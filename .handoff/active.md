@@ -1,69 +1,49 @@
-# Handoff · START CLI portfolio · 2026-12-06 (post-release queue, 2)
+# Handoff · START CLI portfolio · 2026-12-06 (foundation: trustworthy release chain)
 
 ## Goal
-Continuous improvement of the START CLIs and site. Reply in Portuguese. Autonomy granted by the
-user (2026-12-06): proceed as an engineer; ask-list in `~/.claude/CLAUDE.md` still applies.
+Make the CLIs a solid, trustworthy base (user: "preparar uma base realmente solida e confiavel"). Reply in Portuguese. Autonomy granted: decide, do not ask; ask-list in ~/.claude/CLAUDE.md still applies.
 
 ## State
-- HEAD: `548b22b` (parent). Children: cad `301b530`, revit `ebb1387`, solid `45f3e99`, cli `0850a2d`
-  (cli is gitignored in the parent: no pointer), tia `c514398`, navindex `2b381a9`, handoff `cb3ca97`.
-- Queue (`.handoff/plan.md`): steps 1, 2, 3, 5, 6 ticked with evidence. Open: 4, 7, 8.
-- Session setup done: `~/.claude/session-inject.json` injects `~/.claude/operating-card.md` and the
-  full `onecall/SKILL.md` (about 3k tokens) at every start. Not measured yet.
-- Local tia activation state was backed up and restored after the step-1 test. Test machine still has
-  its old trial receipt (ActMachine D7FC920C624471D2).
+- HEAD: `d1da00a` (parent). Children: cad `a708a23`, tia `1d4da5a`, onecall `9d8ce4e`, solid `45f3e99`, revit `ebb1387`, cli `0850a2d` (cli/cad ignored by parent: no pointer). Nothing pushed (parent ahead 5).
+- Live state: none. Test servers stopped; tia local state (HKCU Software\tia-cli, %LOCALAPPDATA%\tia-cli) restored. Browser pane open on start-automacao.com. A pending Mercado Pago order exists for teste-csp@example.com (unpaid).
+- Done this session: old plan fully closed (steps 1-8). A13 Fixed (Drawing Recovery window blocks autoload; plugin-status blockedBy; cad scripts/cold-start-loop.ps1), A52 Won't fix. New tools: onecall PreToolUse gate (`posttool.py --pre`, registered in ~/.claude/settings.json), tia scripts/activation-compat.ps1 (+activation-server.mjs). Haiku subagent test: gate blocked the 3rd isolated call, agent batched the rest.
+- In progress: nothing. New plan opened (.handoff/plan.md, 6 steps).
 
 ## Decisions (and why)
-- Step 1 used a Node server with the real Worker code, `.dev.vars` and SQLite as D1, not `wrangler dev`
-  (not installed; the site tests use the same shim). Script was temporary (scratchpad).
-- navindex 2b381a9: partial commit `git commit -- path` left `MM` because the pre-commit `git add` only
-  reaches the temp index; a post-commit hook resyncs. Hooks reinstalled in cad/tia/solid/codesys.
-- Friction A41/A42/A44/A51/A53 closed with `--partial` (rule or code change, live unverified).
-- Hosted CI added to cad, revit, solid, cli (windows-latest, offline). Fixed three environment-bound
-  tests (solid arityHresult needs SOLIDWORKS interop; cli username scrub; cli telemetry order uses the
-  local offset). tia and codesys already had CI.
-- R3 (DPAPI failure swallowed) stays untested: it cannot be forced. Recorded in
-  `cli/docs/COMMERCIAL-LICENSE-DIFF.md`.
+- No new Haiku worker: cavecrew-investigator/reviewer already run on haiku (read-only); `worker` stays sonnet for integration work.
+- Injection (~3k tokens, 2% of context) not trimmed: the lever is batching (audit: 14% batched, p50 context 134k).
+- Backlog #1 is STALE: cli-update.ps1 already fails closed without an expected SHA (cli e4e9aee, lines 435-443) and the site installer refuses without a hash (C:\site\src\install.mjs:181). `--file` path hashes the file itself by design (trusted local zip). Do not redo it.
+- Gate counts "isolated" calls by token independence (`depends`), not output size; a tiny output used to count as dependent and hid the gate.
 
 ## Next steps (ordered)
-1. Step 4 remainder: A13 (cold-start acad never loads Cad.Plugin) and A52 (re-applying scene-apply on a
-   layout with a viewport leaves vpNumber=2) need a live AutoCAD (Ring 1A, one caller at a time).
-   Ask the user before opening AutoCAD sessions; otherwise leave open.
-2. Step 7: new license rules on a previously activated commercial install. Needs an old release (tia
-   v3.8.1 in `tia/workspace/dist`) plus a receipt it wrote; the server now refuses perpetual requests
-   without `lic`, so build the receipt against a local server or an older server revision.
-3. Step 8: site checkout and contact form under the nonce CSP. Submitting needs user OK. Loading the pages
-   and reading the console is allowed.
-4. After those: token-efficiency analysis the user asked to do "in the next sessions" (measure with
-   `onecall/scripts/audit.py`; trim injection; decide on a Haiku worker agent).
+1. Plan step 1 (backlog #2, tia whitelist): read tia/scripts/whitelist.ps1, confirm the trust gap, fix, add a swap test.
+2. Plan step 2 (#3 behavior tests), then 3 (#8 feedback triage), 4 (#4), 5 (#5), 6 (#9).
+3. At session end re-run `python onecall/scripts/audit.py --since 2026-12-06` and compare with: batched 109 / single 669 (14%), p50 context 134k.
 
 ## Briefing (step 1)
-- Facts: `cad/docs/ATRITO-CLI.md` rows A13 and A52 are the only open friction (`pwsh scripts/friction.ps1 open`).
-  `scripts/friction.ps1 close AN "Fixed: ... Verified: ..." --partial` appends "(live unverified)".
-- Flow: scene-apply CLI (`cad/src/Cad.Cli/EditVerbs.cs`) sends params to the plugin
-  (`cad/src/Cad.Plugin/PluginScene.cs`); `--prune-layouts` already wired.
-- Works: `pwsh scripts/rebuild.ps1` in each repo is the only gate; `gh run watch <id> --exit-status` for CI.
-- Traps: RTK `grep` mangles patterns (use python or /usr/bin/grep); the tool layer halves backslashes in
-  Bash heredocs (build regexes with chr(92) or use the Edit tool); python on Windows needs `C:/` paths,
-  not `/c/`; no attribution lines in commits.
-- Unverified: A51/A53 live behavior; CI for tia and codesys not re-run this session.
+- Facts: backlog row #2 says whitelist.ps1 runs elevated from a protected copy but trusts runtime\v<N>\tia.exe and tia.build.json from the user-writable checkout; a same-user process can replace both and trigger the TiaWhitelist task (cli/docs/BACKLOG-2026-12-05.md row 2, line truncated in my read: read the full row).
+- Flow: unverified; trace whitelist.ps1 callers (init.ps1 registers the task) before editing.
+- Works: gate for every repo is `pwsh scripts/rebuild.ps1` (tia: also its own test script); `pwsh scripts/friction.ps1 open` lists open friction; `python handoff/load_handoff.py --tick N "evidence"` closes plan steps.
+- Traps: RTK `grep` mangles patterns (use /usr/bin/grep or python); Git Bash mangles `/y` `/f` for reg.exe (use PowerShell tool); `cad init` from the cad shim fails with a locked shim exe (run `pwsh scripts/init.ps1` directly); PowerShell here-strings to python replace turn `\n` literal (use the Edit tool); python on Windows needs C:/ paths; no attribution lines in commits; tool layer halves backslashes in Bash heredocs.
+- Unverified: whether the PreToolUse gate fires in future sessions after settings reload (it fired for a Haiku subagent in this one); CI for tia/codesys not re-run; live Drawing Recovery dialog on the fixed plugin-status.
 
 ## Key files
-- `.handoff/plan.md` — queue with done-when conditions
-- `cad/docs/ATRITO-CLI.md` — friction ledger; `cli/docs/COMMERCIAL-LICENSE-DIFF.md` — license rule diff
-- `~/.claude/operating-card.md`, `~/.claude/session-inject.json` — session auto-injection
+- `.handoff/plan.md` — the 6-step plan with done-when conditions
+- `cli/docs/BACKLOG-2026-12-05.md` — ranked backlog (rows 2-9 still open)
+- `tia/scripts/whitelist.ps1`, `tia/scripts/init.ps1` — step 1; `tia/scripts/__navi__.md`
+- `cli/scripts/test-all.ps1` — step 2 harness; `cli/dist/scripts/{cli-update,install-from-zip,uninstall}.ps1`
+- `onecall/hooks/posttool.py` — the gate; `cad/scripts/cold-start-loop.ps1`; `tia/scripts/activation-compat.ps1`
 
 ## First call
-git -C C:/Users/Carlos_Ortiz/.agents/skills status -sb | head -5; cd cad; pwsh -NoProfile -File scripts/friction.ps1 open | cut -c1-90
+cd C:/Users/Carlos_Ortiz/.agents/skills; echo "=== 1 ==="; git status -sb | head -3 | cut -c1-90; echo "=== 2 ==="; /usr/bin/grep -n "^| 2 " cli/docs/BACKLOG-2026-12-05.md | cut -c1-900; echo "=== 3 ==="; wc -l tia/scripts/whitelist.ps1; /usr/bin/grep -nE "Register-ScheduledTask|tia\.exe|tia\.build\.json|Get-FileHash|Copy-Item" tia/scripts/whitelist.ps1 | head -20 | cut -c1-160
 
 ## Open / blockers
-- User decisions pending: create a Haiku worker agent in `~/.claude/agents`? (not created)
-- Owner action: `C:\site\.dev.vars` holds `ACTIVATION_KEY` in clear.
-- Parent repo has unrelated dirty files (.gitignore, kicad, onecall, synced/ deletions); do not touch.
+- User decisions pending: backlog #11 (employee-name labels in a public cad demo video), #12 (dirty parent repo), commercial direction.
+- Owner action: C:\site\.dev.vars holds ACTIVATION_KEY in clear.
 
 ## Skills
 - cli
 - onecall
 
 ## Effort
-medium for step 4/7 — live or integration work. Raise if a live AutoCAD session is needed.
+medium for step 1 — security change in an elevated path plus a test. Raise if the fix needs a signing scheme (then it merges with step 4).

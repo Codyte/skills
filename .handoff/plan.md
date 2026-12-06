@@ -1,17 +1,8 @@
-# Plan · post-release improvement queue · opened 2026-12-05
-Never release or deploy the site without asking.
-- [x] 1. End-to-end perpetual activation: released zip against local `wrangler dev`, no production writes — done when: the client gets status=ok, a local D1 row exists, and a second machineId is refused
-      evidence: 2026-12-06: v3.10.0 commercial zip (sha d3c8f0d4...5114) runtime/v21/tia.exe vs local Node server (real Worker code, .dev.vars ACTIVATION_KEY = embedded activation.pub, SQLite as D1): client status valid/activation=server, row in activations, 2nd machineId refused (also other board), no-lic refused. Local only, prod untouched; machine state restored.
-- [x] 2. NAV INDEX pre-commit hook leaves a stale index after `git commit -- paths` — done when: a partial commit in a temp repo ends with a clean `git status`
-      evidence: 2026-12-06 navindex 2b381a9: post-commit hook resyncs index after 'git commit -- paths' (was MM); test_navindex.check_partial_commit_resync passes; hooks reinstalled in cad/tia/solid/codesys; parent pointer a662c96
-- [x] 3. `cli/scripts/sync.ps1 --apply` keeps NAV INDEX headers in twins — done when: apply followed by `git status` shows no header-only change in the five CLIs
-      evidence: 2026-12-06 cli sync.ps1 --apply keeps twin NAV INDEX header (regex shared, prepended on write); test-all.ps1 asserts header kept + --check clean after apply; test-all ALL GATES PASSED exit 0; sync --check IN-SYNC in 5 CLIs
-- [ ] 4. Close cad friction A13, A41, A42, A44, A51-A53 — done when: `pwsh scripts/friction.ps1 open` in cad lists none and rebuild exits 0
-- [x] 5. License test gaps: revit harness, R3 and R4 — done when: `rebuild.ps1` runs them and a reverted fix fails
-      evidence: 2026-12-06 revit 2433574: cad license suite ported (6 cases pass under rebuild.ps1; clock walk-back mutation fails license.PerpetualAndClockRollback). R4: solid c85e8ee + tia c514398 PostRefusal tests, reverting the fix fails both. R3 stays untestable (DPAPI failure cannot be forced), recorded in COMMERCIAL-LICENSE-DIFF.md
-- [x] 6. Offline CI for cli, cad, revit, solid — done when: a workflow run is green in each, or a doc states why a repo cannot run hosted
-      evidence: 2026-12-06 hosted CI green: cad run 47656806746, revit 47656945567, solid 47657205551, cli 47657591363 (windows-latest, offline build/tests/docs checks; cli runs test-all.ps1). Env-dependent tests fixed: solid arityHresult skips without SOLIDWORKS interop, cli username scrub skipped on GITHUB_ACTIONS, cli telemetry order test uses local offset
-- [x] 7. New license rules against a real activated commercial install (never exercised) — done when: a commercial build activated by the previous version still reports licensed under the new one
-      evidence: 2026-12-06 local only: tia v3.8.1 runtime/v21 activated a pool-paid perpetual lic against local Node server (real Worker, ACTIVATION_KEY from .dev.vars, in-memory D1; old no-lic protocol emulated), wrote receipt kind=perpetual; v3.10.0 runtime/v21 then ran 'env' exit 0 with activate URL dead (offline). Finding: an unmodified old client WITHOUT lic is refused by the new server ('update the CLI'), expected. No server writes, trial/prod untouched; HKCU+lastseen restored
-- [x] 8. Site: submit checkout and contact form in a real browser after the nonce CSP — done when: no CSP violation in the console (submitting needs user OK)
-      evidence: 2026-12-06 live: contato form + comprar POST under nonce CSP: no securitypolicyviolation, console empty, checkout fetch ok -> redirected to Mercado Pago (not paid); inline script has nonce, 0 inline handlers
+# Plan · solid foundation: trustworthy release chain · opened 2026-12-06
+Source: cli/docs/BACKLOG-2026-12-05.md. Autonomy granted by the user; ask-list in ~/.claude/CLAUDE.md still applies.
+- [ ] 1. Backlog #2: tia whitelist.ps1 trusts a user-writable runtime\v<N>\tia.exe while elevated — done when: the task verifies the exe (hash or signature) from a protected copy before running it, a test fails when the exe is swapped, and tia rebuild exits 0
+- [ ] 2. Backlog #3: behavior tests for cli-update.ps1, install-from-zip.ps1, uninstall.ps1 (today only parse + ASCII) — done when: cli/scripts/test-all.ps1 runs them in a temp dir (bad hash refused, good zip installed, uninstall removes only its paths) and a reverted fix fails
+- [ ] 3. Backlog #8: triage the 7 untriaged licensee reports in tia/workspace/feedback/ (2026-12-03) — done when: each file is cited by key in a ledger row (Fixed/Won't fix/Superseded) or in an answer
+- [ ] 4. Backlog #4: package authenticity beyond a SHA-256 from the same channel — done when: a decision record (signature scheme, key custody) exists in cli/docs and the update path verifies it, or a Won't fix with the measured risk
+- [ ] 5. Backlog #5: unify the 5 CommercialLicense.cs copies behind CliKit — done when: one source builds in all 5 CLIs, every license suite still passes, sync.ps1 --check clean
+- [ ] 6. Backlog #9: live validation per CLI (clean-machine install, init.ps1 after update, one live IDE verb each) — done when: a dated evidence line per CLI
