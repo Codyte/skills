@@ -7,6 +7,7 @@ Solid, trustworthy CLI base (user: "base realmente solida e confiavel"). Reply i
 - HEAD: `1be6d58` (parent, unchanged, 6+ ahead of origin). Children ahead of origin: cli `38b2455` (9), cad `ddf3e47` (5), revit `fa7592c` (4), tia `40f29d8` (2), solid `9abd71c` (1), codesys `081497a` (1). Nothing pushed, nothing released.
 - Live state: SOLIDWORKS 2026, AutoCAD 2027, Revit 2027.4 (add-in loaded, "Sempre carregar" accepted) and TIA Portal V21 (scratch copy of proj/Demo.empty in the session scratchpad) are open. tia init is green (tasks + whitelist). Close the IDEs when done.
 - Done this session: plan "trustworthy release chain" fully ticked (0 open). Steps 1, 2, 3 were already built; 4 and 5 are recorded Won't fix now (cli/docs/PACKAGE-AUTHENTICITY.md, COMMERCIAL-LICENSE-DIFF.md); 6 live-validated solid, cad, revit, tia, codesys (evidence in cli/docs/BACKLOG-2026-12-05.md row 9). Feedback verbs verified in all 5 CLIs; bare tokens (ghp_, sk-, AKIA, Bearer, JWT) are now redacted (kit + cad/revit/tia legacy redactors, c88af31 and siblings). revit: install-addin reuses the slot of an identical dll (313c218); add-in writes %LOCALAPPDATA%\revit-cli\plugin-<pid>.log and `rvt status` says why it is not loaded (e021002).
+- onecall/handoff work (after the plan closed): measure.py (onecall 43090f8) showed call-count is NOT the lever: fixed prefix ~87k tokens (tool schemas ~35k, system ~8k, skill listing capped at 30k chars, MCP/deferred/agent listings, CLAUDE.md, SessionStart hooks ~4k), cache reads 61% of cost, tool results only 29% of window growth, lone read after lone read = 2% of requests. Fixed in onecall 9b52db8: depends() ignores flags/bounds and same-program reruns (gate replay 24 -> 57 fires on 10,982 requests), audit.py counts unlabelled multi-piece as batched (15% -> 77%). handoff edac7eb: `--tick`/`--drop` print a one-line handoff-boundary nudge when the window is >=100k. NOT done, by decision: trimming caveman/ponytail hook text (~1.3k tokens) and owned skill descriptions (~1k tokens): under 3% of the prefix, risk to triggering. The prefix is mostly harness-provided (tools, system prompt); session length (hand off at step boundaries above ~100k) is the real lever.
 - In progress: nothing.
 
 ## Decisions (and why)
@@ -18,6 +19,7 @@ Solid, trustworthy CLI base (user: "base realmente solida e confiavel"). Reply i
 - Clean-machine install deferred by owner: no Hyper-V, no Windows Sandbox, Docker is Linux-only here.
 
 ## Next steps (ordered)
+0. After 2-3 sessions, re-run `python onecall/scripts/measure.py --since <date> --gate` and compare: window p50 last-request (230k), gate fires (57), cache_read share (61%).
 1. Close the open IDEs (SolidWorks, AutoCAD, Revit, TIA Portal) if the user is done.
 2. Owner decisions pending: push the local commits (parent + 6 children); #11 employee-name labels in the public cad demo video; #12 dirty parent repo; ACTIVATION_KEY in clear in C:\site\.dev.vars.
 3. Before the next release: clean-machine install proof (enable Windows Sandbox = reboot, or a VM), then `pwsh scripts/release.ps1` dry-run per product.
