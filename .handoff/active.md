@@ -1,49 +1,45 @@
-# Handoff · START CLI portfolio · 2026-12-06 (release-chain plan closed)
+# Handoff · START CLI portfolio · 2026-12-06 (roadmap: CLIs as AI tools)
 
 ## Goal
-Solid, trustworthy CLI base (user: "base realmente solida e confiavel"). Reply in Portuguese. Autonomy granted: decide, do not ask; the ask-list in ~/.claude/CLAUDE.md still applies.
+Turn each CLI (tia, cad, solid, revit, codesys, kicad) into a tool an AI uses in one call, safely, with bounded output and self-proof. Reply in Portuguese. Autonomy granted: decide, do not ask; the ask-list in ~/.claude/CLAUDE.md still applies.
 
 ## State
-- HEAD: `1be6d58` (parent, unchanged, 6+ ahead of origin). Children ahead of origin: cli `38b2455` (9), cad `ddf3e47` (5), revit `fa7592c` (4), tia `40f29d8` (2), solid `9abd71c` (1), codesys `081497a` (1). Nothing pushed, nothing released.
-- Live state: SOLIDWORKS 2026, AutoCAD 2027, Revit 2027.4 (add-in loaded, "Sempre carregar" accepted) and TIA Portal V21 (scratch copy of proj/Demo.empty in the session scratchpad) are open. tia init is green (tasks + whitelist). Close the IDEs when done.
-- Done this session: plan "trustworthy release chain" fully ticked (0 open). Steps 1, 2, 3 were already built; 4 and 5 are recorded Won't fix now (cli/docs/PACKAGE-AUTHENTICITY.md, COMMERCIAL-LICENSE-DIFF.md); 6 live-validated solid, cad, revit, tia, codesys (evidence in cli/docs/BACKLOG-2026-12-05.md row 9). Feedback verbs verified in all 5 CLIs; bare tokens (ghp_, sk-, AKIA, Bearer, JWT) are now redacted (kit + cad/revit/tia legacy redactors, c88af31 and siblings). revit: install-addin reuses the slot of an identical dll (313c218); add-in writes %LOCALAPPDATA%\revit-cli\plugin-<pid>.log and `rvt status` says why it is not loaded (e021002).
-- onecall/handoff work (after the plan closed): measure.py (onecall 43090f8) showed call-count is NOT the lever: fixed prefix ~87k tokens (tool schemas ~35k, system ~8k, skill listing capped at 30k chars, MCP/deferred/agent listings, CLAUDE.md, SessionStart hooks ~4k), cache reads 61% of cost, tool results only 29% of window growth, lone read after lone read = 2% of requests. Fixed in onecall 9b52db8: depends() ignores flags/bounds and same-program reruns (gate replay 24 -> 57 fires on 10,982 requests), audit.py counts unlabelled multi-piece as batched (15% -> 77%). handoff edac7eb: `--tick`/`--drop` print a one-line handoff-boundary nudge when the window is >=100k. NOT done, by decision: trimming caveman/ponytail hook text (~1.3k tokens) and owned skill descriptions (~1k tokens): under 3% of the prefix, risk to triggering. The prefix is mostly harness-provided (tools, system prompt); session length (hand off at step boundaries above ~100k) is the real lever.
-- In progress: nothing.
+- HEAD: `b6518a6` (parent); children ahead of origin, nothing pushed, nothing released: cli (roadmap doc committed), cad, revit, tia, solid, codesys, onecall `9b52db8`, handoff `edac7eb`.
+- Live state: SOLIDWORKS 2026, AutoCAD 2027, Revit 2027.4 and TIA Portal V21 (scratch copy of proj/Demo.empty under the session scratchpad) are still open: close them. tia init is green. Connector "Claude Docs" disabled on the account (never used); re-enable from the composer + menu if needed.
+- Done this session: release-chain plan closed (0 open, archived); feedback verbs verified in 5 CLIs and bare-token redaction fixed; revit add-in slot reuse (313c218) and startup log + `rvt status` reason (e021002); onecall measurement (measure.py 43090f8), depends()/audit fixes (9b52db8), handoff `--tick` boundary nudge (edac7eb). Findings: fixed prefix ~87k tokens, cache reads 61% of cost, tool results 29% of window growth, lone read-after-read 2% of requests.
+- In progress: nothing. New plan `.handoff/plan.md` has 9 open steps.
 
 ## Decisions (and why)
-- Backlog #2 superseded by tia c17bac1 (A340 option 3); residual on opt-in dev machines accepted, needs signing/admin-only runtime to close.
-- #4 signature and #5 CommercialLicense unification: Won't fix now (gain small, lockout risk, no live validation). Triggers in the two docs.
-- #13 (new row): cad/revit/tia keep their own feedback redactor beside the kit; migrate when a fifth edit is needed.
-- codesys `init -Check` message was already explicit; no change.
-- IP addresses are not redacted in feedback: user said not needed.
-- Clean-machine install deferred by owner: no Hyper-V, no Windows Sandbox, Docker is Linux-only here.
+- Roadmap order: clean-machine proof first (the customer path is only sandbox-tested), then solid (largest gap vs the playbook), tia depth, revit doctor, codesys second OEM, kicad, blind replay. Rationale in cli/docs/ROADMAP-AI-TOOLS.md.
+- Won't fix now (unchanged): package signature (#4), CommercialLicense unification (#5), unify feedback redactor (#13, when a fifth edit is needed).
+- Do not trim caveman/ponytail hook text or owned skill descriptions: <3% of the prefix, risk to triggering. The prefix is mostly harness-provided; reduce by disabling unused connectors/plugins and by handing off at step boundaries above ~100k.
 
 ## Next steps (ordered)
-0. After 2-3 sessions, re-run `python onecall/scripts/measure.py --since <date> --gate` and compare: window p50 last-request (230k), gate fires (57), cache_read share (61%).
-1. Close the open IDEs (SolidWorks, AutoCAD, Revit, TIA Portal) if the user is done.
-2. Owner decisions pending: push the local commits (parent + 6 children); #11 employee-name labels in the public cad demo video; #12 dirty parent repo; ACTIVATION_KEY in clear in C:\site\.dev.vars.
-3. Before the next release: clean-machine install proof (enable Windows Sandbox = reboot, or a VM), then `pwsh scripts/release.ps1` dry-run per product.
-4. Revit: run `scripts/install-addin.ps1` + restart Revit to load the plugin with the startup log (the open Revit still runs the previous dll).
+1. Close the open IDEs when the user is done. Ask the user which clean-machine route (Windows Sandbox needs a reboot) before plan step 1.
+2. Start plan step 2 (solid schema + field-bench): read `cad/.handoff/twin-cli-playbook.md` section 2 pillars 1-2 and `cad/src/Cad.Cli/Help.cs` as the reference, then `solid/src/Solid.Cli`. Steps 2/3 (solid) and 6 (revit) touch disjoint repos and can run as parallel lanes.
+3. After 2-3 sessions re-run `python onecall/scripts/measure.py --since <date> --gate`; compare first-request window (87k), last-request p50 (230k), gate fires (57), cache_read share (61%).
+4. Owner decisions pending: push local commits; #11 employee names in the public cad video; #12 dirty parent repo; ACTIVATION_KEY in clear in C:\site\.dev.vars.
 
 ## Briefing (step 1)
-- Facts: backlog = cli/docs/BACKLOG-2026-12-05.md rows 1-13; rows 2, 4, 5, 9 carry dated decisions/evidence. Plan file `.handoff/plan.md` has 0 open steps.
-- Works: gate per repo `pwsh scripts/rebuild.ps1`; cli kit tests `dotnet run --project csharp/CliKit.Tests -f net8.0` (109 asserts); portfolio `pwsh cli/scripts/sync.ps1 --check` (0 drift); onecall audit `python onecall/scripts/audit.py --since 2026-12-06` (today: batched 70 vs single 404 = 15%, p50 context 161k; baseline 14% / 134k).
-- Traps: Bash heredocs through the tool layer halve backslashes (`\\n` became a real newline in a C# string; use the Edit tool for escapes); RTK `grep` mangles patterns (use /usr/bin/grep); solid `feedback --file` only reads under solid/workspace; python on Windows needs utf-8 explicit for non-ASCII; computer-use is unavailable over Remote Control; Revit modal prompts can be answered with UIA + SendMessage BM_CLICK on the button hwnd (SendKeys and Invoke fail).
-- Unverified: CI for tia/codesys; licensed path live (no tia.lic here); clean-machine install; the new Revit plugin log on a live Revit.
+- Facts: roadmap table and per-CLI items in `cli/docs/ROADMAP-AI-TOOLS.md`; the capability matrix is grep-based and marks solid `--schema` as unverified (check `solid help --json` and the solid CLI source before building). Playbook: `cad/.handoff/twin-cli-playbook.md` (pillars section 2, gap matrix section 3, recipe section 4).
+- Works: per-repo gate `pwsh scripts/rebuild.ps1`; portfolio `pwsh cli/scripts/sync.ps1 --check`; kit tests `dotnet run --project cli/csharp/CliKit.Tests -f net8.0`; live probes this session: `solid.ps1 info`, `cad.ps1 plugin-status`, `revit/scripts/rvt.exe status`, `tia.ps1 info`, `codesys.ps1 tree --project <copy> --max-depth 2`.
+- Traps: Bash heredocs through the tool layer halve backslashes (a `\\n` became a real newline in C#/Python source; use the Edit tool for escapes); RTK `grep` mangles patterns (use /usr/bin/grep); solid `feedback --file` only reads under solid/workspace; python on Windows needs utf-8 explicit for non-ASCII; computer-use is unavailable over Remote Control (Revit prompts were answered with UIA + SendMessage BM_CLICK on the button hwnd); the `sleep N` foreground pattern is blocked, use a PowerShell polling loop; tia ring 1 needs the Portal open and the shim (`tia.ps1`), never `tia.exe`.
+- Unverified: solid `--schema`/field-bench/rules-check/preview status; the licensed path live (no tia.lic here); clean-machine install; CI for tia/codesys; whether disabling Claude Docs shrinks the first-request window (measure next session).
 
 ## Key files
-- `cli/docs/BACKLOG-2026-12-05.md`, `cli/docs/PACKAGE-AUTHENTICITY.md`, `cli/docs/COMMERCIAL-LICENSE-DIFF.md` — decisions and evidence
-- `cli/csharp/CliKit/CliFeedbackEngine.cs` — shared redactor; `cad/src/Cad.Core/Feedback.cs`, `revit/src/Rvt.Core/Feedback.cs`, `tia/src/Tia.Core/CliDiagnostics.cs` — legacy redactors
-- `revit/src/Rvt.Core/Plugin/PluginLog.cs`, `revit/scripts/install-addin.ps1`
+- `cli/docs/ROADMAP-AI-TOOLS.md` — this roadmap; `cli/docs/BACKLOG-2026-12-05.md` — rows 1-13 with decisions and live evidence
+- `cad/.handoff/twin-cli-playbook.md` — pillars, gap matrix, 7-step recipe; `cad/scripts/field-bench.ps1`, `cad/src/Cad.Cli/Help.cs` — reference implementations
+- `onecall/scripts/measure.py`, `onecall/SKILL.md` — measurement and the cost findings
 
 ## First call
-cd C:/Users/Carlos_Ortiz/.agents/skills; echo "=== 1 ==="; for r in . cli cad revit tia solid codesys; do echo "$r $(git -C $r status -sb | head -1 | cut -c1-60)"; done; echo "=== 2 ==="; tasklist | /usr/bin/grep -ioE "^(SLDWORKS|acad|Revit|Siemens.Automation.Portal)\.exe" | sort -u
+cd C:/Users/Carlos_Ortiz/.agents/skills; echo "=== 1 ==="; for r in . cli cad solid revit tia codesys; do echo "$r $(git -C $r status -sb | head -1 | cut -c1-50)"; done; echo "=== 2 ==="; tasklist | /usr/bin/grep -ioE "^(SLDWORKS|acad|Revit|Siemens.Automation.Portal)\.exe" | sort -u; echo "=== 3 ==="; ls solid/src | head -8; ls solid/scripts | head -20 | tr '\n' ' '
 
 ## Open / blockers
-- User decisions: push, #11, #12, ACTIVATION_KEY, clean-machine route.
+- User decisions: clean-machine route (reboot), push, #11, #12, ACTIVATION_KEY.
 
 ## Skills
 - cli
+- onecall
 
 ## Effort
-low for step 1 (close apps, check status). Raise to medium if the user picks the clean-machine route or the release.
+medium for step 2 — port of a known pattern. Raise to high if solid has no machine-readable help at all and the verb table must be reshaped first.
