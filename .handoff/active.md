@@ -1,65 +1,69 @@
-# Handoff · .agents/skills · 2026-08-04
+# Handoff · START CLI portfolio · 2026-12-06 (post-release queue, 2)
 
 ## Goal
-Split the `handoff` skill's memory into two levels — persistent project constraints vs
-per-session state — so a constraint can no longer be lost by the copy-forward that carried it.
+Continuous improvement of the START CLIs and site. Reply in Portuguese. Autonomy granted by the
+user (2026-12-06): proceed as an engineer; ask-list in `~/.claude/CLAUDE.md` still applies.
 
 ## State
-- HEAD: 0a534f4 (parent) / 7373086 (handoff submodule) — all 4 submodule commits + their parent
-  bumps pushed, `main...origin/main` clean.
-- Live state: this repo now runs on the new format — `.handoff/standing.md` exists (2 entries,
-  migrated) and `active.md` no longer carries the inline section. Boot injects both.
-- Done:
-  - `standing.md` (level 0): `standing_file()`, `migrate_standing()`, `standing_status()`,
-    `STANDING_CAP=30`. Injected at boot ahead of the handoff and independently of it.
-  - `--archive` lifts a legacy `## Standing decisions` section out on first run, then nudges to
-    prune past the cap — at handoff time, never at boot (a boot warning would cost tokens/turn).
-  - `legacy_note()`: one line at boot telling an agent resuming an old-format handoff what to do;
-    two branches (no standing.md yet / stale duplicate). Self-extinguishing.
-  - `--grep` now searches `standing.md` first, labelled LIVE — it is never archived, so a live
-    constraint was the one thing the decision-finder could not find.
-  - `boot_breakdown()` accounts standing.md in the boot floor.
-  - Docs: SKILL.md (**Two levels** + **Resuming a handoff written in the old format**), README.md.
-    Selftest extended (lift idempotency, archive can't eat level 0, grep reaches it, legacy_note
-    both branches) — `--selftest` passes.
-- In progress: nothing mid-flight.
+- HEAD: `548b22b` (parent). Children: cad `301b530`, revit `ebb1387`, solid `45f3e99`, cli `0850a2d`
+  (cli is gitignored in the parent: no pointer), tia `c514398`, navindex `2b381a9`, handoff `cb3ca97`.
+- Queue (`.handoff/plan.md`): steps 1, 2, 3, 5, 6 ticked with evidence. Open: 4, 7, 8.
+- Session setup done: `~/.claude/session-inject.json` injects `~/.claude/operating-card.md` and the
+  full `onecall/SKILL.md` (about 3k tokens) at every start. Not measured yet.
+- Local tia activation state was backed up and restored after the step-1 test. Test machine still has
+  its old trial receipt (ActMachine D7FC920C624471D2).
 
 ## Decisions (and why)
-- Two files, not one — the gain is the failure mode, not tokens: input cost is identical (same
-  bytes injected), output saves only ~300-600 tok/handoff. What changes is that a file nobody
-  rewrites cannot be silently reworded or dropped.
-- Level 0 is **not** immutable and **not** "injected only once" — a SessionStart hook writes into
-  the context, which is re-sent every turn. So it needs a cap (30 lines) and a retire rule, or it
-  eats the very saving the skill exists to produce.
-- Rejected `--init` / `--install`: `--ensure-hook` already is the install; an `--init` would create
-  an empty scaffold that gets injected every turn and invites narrative. Create the file when a
-  verdict actually binds.
-- Boundary with `~/.claude/.../memory/`: memory = who the user is, cross-project. standing.md =
-  constraints on this repo, versioned with it. A fact fitting both goes to memory.
-- Corrected a claim the split invalidated ("the archive keeps retired entries") — post-migration a
-  retired entry is in git (`git log -p .handoff/standing.md`); only pre-split inline sections are
-  in `archive/`. Mattered because that guarantee is what makes pruning safe.
+- Step 1 used a Node server with the real Worker code, `.dev.vars` and SQLite as D1, not `wrangler dev`
+  (not installed; the site tests use the same shim). Script was temporary (scratchpad).
+- navindex 2b381a9: partial commit `git commit -- path` left `MM` because the pre-commit `git add` only
+  reaches the temp index; a post-commit hook resyncs. Hooks reinstalled in cad/tia/solid/codesys.
+- Friction A41/A42/A44/A51/A53 closed with `--partial` (rule or code change, live unverified).
+- Hosted CI added to cad, revit, solid, cli (windows-latest, offline). Fixed three environment-bound
+  tests (solid arityHresult needs SOLIDWORKS interop; cli username scrub; cli telemetry order uses the
+  local offset). tia and codesys already had CI.
+- R3 (DPAPI failure swallowed) stays untested: it cannot be forced. Recorded in
+  `cli/docs/COMMERCIAL-LICENSE-DIFF.md`.
 
 ## Next steps (ordered)
-1. (optional) Nothing pending on the skill. When another repo with an old-format handoff runs
-   `/handoff`, the migration is automatic — no action needed here.
-2. (optional) Resolve the ~74 unrelated pre-existing dirty/deleted paths in the parent repo (not
-   from this session or the last) — commit, restore, or confirm intentional deletion.
-3. (optional) Roll navindex out to repos beyond `C:\Server` / `C:\Server_Dev`.
+1. Step 4 remainder: A13 (cold-start acad never loads Cad.Plugin) and A52 (re-applying scene-apply on a
+   layout with a viewport leaves vpNumber=2) need a live AutoCAD (Ring 1A, one caller at a time).
+   Ask the user before opening AutoCAD sessions; otherwise leave open.
+2. Step 7: new license rules on a previously activated commercial install. Needs an old release (tia
+   v3.8.1 in `tia/workspace/dist`) plus a receipt it wrote; the server now refuses perpetual requests
+   without `lic`, so build the receipt against a local server or an older server revision.
+3. Step 8: site checkout and contact form under the nonce CSP. Submitting needs user OK. Loading the pages
+   and reading the console is allowed.
+4. After those: token-efficiency analysis the user asked to do "in the next sessions" (measure with
+   `onecall/scripts/audit.py`; trim injection; decide on a Haiku worker agent).
+
+## Briefing (step 1)
+- Facts: `cad/docs/ATRITO-CLI.md` rows A13 and A52 are the only open friction (`pwsh scripts/friction.ps1 open`).
+  `scripts/friction.ps1 close AN "Fixed: ... Verified: ..." --partial` appends "(live unverified)".
+- Flow: scene-apply CLI (`cad/src/Cad.Cli/EditVerbs.cs`) sends params to the plugin
+  (`cad/src/Cad.Plugin/PluginScene.cs`); `--prune-layouts` already wired.
+- Works: `pwsh scripts/rebuild.ps1` in each repo is the only gate; `gh run watch <id> --exit-status` for CI.
+- Traps: RTK `grep` mangles patterns (use python or /usr/bin/grep); the tool layer halves backslashes in
+  Bash heredocs (build regexes with chr(92) or use the Edit tool); python on Windows needs `C:/` paths,
+  not `/c/`; no attribution lines in commits.
+- Unverified: A51/A53 live behavior; CI for tia and codesys not re-run this session.
 
 ## Key files
-- [handoff/load_handoff.py](handoff/load_handoff.py) — level-0 functions at L108-L173; see its
-  NAV INDEX header for the map
-- [handoff/SKILL.md](handoff/SKILL.md) — "Two levels" + old-format resume guidance
-- `.handoff/standing.md` — this repo's own level 0 (edit in place, never rewrite)
+- `.handoff/plan.md` — queue with done-when conditions
+- `cad/docs/ATRITO-CLI.md` — friction ledger; `cli/docs/COMMERCIAL-LICENSE-DIFF.md` — license rule diff
+- `~/.claude/operating-card.md`, `~/.claude/session-inject.json` — session auto-injection
+
+## First call
+git -C C:/Users/Carlos_Ortiz/.agents/skills status -sb | head -5; cd cad; pwsh -NoProfile -File scripts/friction.ps1 open | cut -c1-90
 
 ## Open / blockers
-None.
+- User decisions pending: create a Haiku worker agent in `~/.claude/agents`? (not created)
+- Owner action: `C:\site\.dev.vars` holds `ACTIVATION_KEY` in clear.
+- Parent repo has unrelated dirty files (.gitignore, kicad, onecall, synced/ deletions); do not touch.
 
 ## Skills
-- navindex
+- cli
+- onecall
 
 ## Effort
-low para o passo 1 — não há trabalho pendente na skill; os passos 2 e 3 são triagem git mecânica
-e rollout documentado. Suba para medium se mexer em `load_handoff.py` de novo: rode
-`--selftest` antes e depois, é o que segura o parser de seções e a migração.
+medium for step 4/7 — live or integration work. Raise if a live AutoCAD session is needed.
