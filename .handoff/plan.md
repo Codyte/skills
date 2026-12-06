@@ -18,3 +18,13 @@ Backlog and evidence: `cli/docs/BACKLOG-2026-12-05.md`. Never `release --apply`,
 - [x] 8. Site review findings — done when: body size caps and atomic rate limit/attempt counters are tested, privacy notice covers IP location, site tests pass; committed, not deployed
       Ruling: findings 1 (needs a client release) and 4 (CSP nonces, breaks static pages) stay open in the review note; finding 5 is the owner's action
       evidence: site 7b4e585, 9caeafc; 106/106; not pushed, needs D1 migration before deploy
+
+# Plan · post-release improvement queue · opened 2026-12-05
+Never release or deploy the site without asking.
+- [ ] 1. NAV INDEX pre-commit hook leaves a stale index after `git commit -- paths` — done when: a partial commit in a temp repo ends with a clean `git status`
+- [ ] 2. `cli/scripts/sync.ps1 --apply` keeps NAV INDEX headers in twins — done when: apply followed by `git status` shows no header-only change in the five CLIs
+- [ ] 3. Close cad friction A13, A41, A42, A44, A51-A53 — done when: `pwsh scripts/friction.ps1 open` in cad lists none and rebuild exits 0
+- [ ] 4. License test gaps: revit harness, R3 and R4 — done when: `rebuild.ps1` runs them and a reverted fix fails
+- [ ] 5. Offline CI for cli, cad, revit, solid — done when: a workflow run is green in each, or a doc states why a repo cannot run hosted
+- [ ] 6. New license rules against a real activated commercial install (never exercised) — done when: a commercial build activated by the previous version still reports licensed under the new one
+- [ ] 7. Site: submit checkout and contact form in a real browser after the nonce CSP — done when: no CSP violation in the console (submitting needs user OK)
