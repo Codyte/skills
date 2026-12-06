@@ -15,7 +15,7 @@ Turn each CLI (tia, cad, solid, revit, codesys, kicad) into a tool an AI uses in
 - Do not trim caveman/ponytail hook text or owned skill descriptions: <3% of the prefix, risk to triggering. The prefix is mostly harness-provided; reduce by disabling unused connectors/plugins and by handing off at step boundaries above ~100k.
 
 ## Next steps (ordered)
-1. Close the open IDEs when the user is done. Ask the user which clean-machine route (Windows Sandbox needs a reboot) before plan step 1.
+1. Clean-machine proof parked (user remote, no reboot); plan step 1 dropped, reopen when at the machine. Close open IDEs when the user is done.
 2. Start plan step 2 (solid schema + field-bench): read `cad/.handoff/twin-cli-playbook.md` section 2 pillars 1-2 and `cad/src/Cad.Cli/Help.cs` as the reference, then `solid/src/Solid.Cli`. Steps 2/3 (solid) and 6 (revit) touch disjoint repos and can run as parallel lanes.
 3. After 2-3 sessions re-run `python onecall/scripts/measure.py --since <date> --gate`; compare first-request window (87k), last-request p50 (230k), gate fires (57), cache_read share (61%).
 4. Owner decisions pending: push local commits; #11 employee names in the public cad video; #12 dirty parent repo; ACTIVATION_KEY in clear in C:\site\.dev.vars.
@@ -24,7 +24,7 @@ Turn each CLI (tia, cad, solid, revit, codesys, kicad) into a tool an AI uses in
 - Facts: roadmap table and per-CLI items in `cli/docs/ROADMAP-AI-TOOLS.md`; the capability matrix is grep-based and marks solid `--schema` as unverified (check `solid help --json` and the solid CLI source before building). Playbook: `cad/.handoff/twin-cli-playbook.md` (pillars section 2, gap matrix section 3, recipe section 4).
 - Works: per-repo gate `pwsh scripts/rebuild.ps1`; portfolio `pwsh cli/scripts/sync.ps1 --check`; kit tests `dotnet run --project cli/csharp/CliKit.Tests -f net8.0`; live probes this session: `solid.ps1 info`, `cad.ps1 plugin-status`, `revit/scripts/rvt.exe status`, `tia.ps1 info`, `codesys.ps1 tree --project <copy> --max-depth 2`.
 - Traps: Bash heredocs through the tool layer halve backslashes (a `\\n` became a real newline in C#/Python source; use the Edit tool for escapes); RTK `grep` mangles patterns (use /usr/bin/grep); solid `feedback --file` only reads under solid/workspace; python on Windows needs utf-8 explicit for non-ASCII; computer-use is unavailable over Remote Control (Revit prompts were answered with UIA + SendMessage BM_CLICK on the button hwnd); the `sleep N` foreground pattern is blocked, use a PowerShell polling loop; tia ring 1 needs the Portal open and the shim (`tia.ps1`), never `tia.exe`.
-- Unverified: solid `--schema`/field-bench/rules-check/preview status; the licensed path live (no tia.lic here); clean-machine install; CI for tia/codesys; whether disabling Claude Docs shrinks the first-request window (measure next session).
+- Verified 2026-12-06 (solid, via `pwsh -NoProfile -File scripts/solid.ps1`, not bash): `help --json` prints text, not JSON; `help <verb> --schema` returns only Usage/Summary (no skeleton); `help --index` and `help <verb> --usage` exist; `spec-check` verb exists (src/Solid.Core/Spec/SpecCheck.cs). So plan step 2 is real work. Unverified: solid field-bench/rules-check/preview status; the licensed path live (no tia.lic here); clean-machine install; CI for tia/codesys; whether disabling Claude Docs shrinks the first-request window (measure next session).
 
 ## Key files
 - `cli/docs/ROADMAP-AI-TOOLS.md` — this roadmap; `cli/docs/BACKLOG-2026-12-05.md` — rows 1-13 with decisions and live evidence
