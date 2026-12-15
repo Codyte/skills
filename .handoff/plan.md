@@ -11,3 +11,12 @@ Detail and rationale: `cli/docs/ROADMAP-AI-TOOLS.md` (sections A-G). Gate per re
 - [ ] 7. codesys: second OEM profile (Machine Expert or WAGO) passes `tree`, `compile`, `export-plcopen` — done when: a dated run on that profile
 - [ ] 8. kicad (`kia`): `help --schema`, telemetry/friction/review loop, `feedback` through CliKit — done when: `kia help <verb> --schema` < 2 KB for each declarative verb and a redaction test passes
 - [ ] 9. Blind replay v2 per CLI on a cheap model (src/ and .handoff/ forbidden) — done when: every friction costing >= 2 calls is an A<N> row with a status
+
+# Plan · onecall + navindex twin v2 · opened 2026-12-15
+Catalog: `onecall_navindex_100_atritos.md` (100 frictions F01-F100). Gates: `python navindex/scripts/test_navindex.py`, `python onecall/scripts/navbridge.py --selftest`, `python onecall/scripts/oc.py --selftest`, `python onecall/hooks/posttool.py --selftest`, `python onecall/scripts/install.py --selftest`.
+- [x] T1. navindex Wave 1+2 (F21 Windows grep, F22 JSON/array/single-line, F23-F25 testlog/buildlog/gitlog, F41 10K/45K heft, F45 --check, F50 --find, F91 Lstart-Lend ranges, F95 secret redaction, F96 --slice) — done when: all new unit tests in `navindex/scripts/test_navindex.py` pass and `navindex.py` outline latency < 50ms on 5k lines
+      evidence: navindex 803ae0d: F21/F22/F23-F25/F41/F45/F50/F91/F95/F96; test_navindex.py green, 5k outline 12.0ms
+- [x] T2. onecall Wave 1+2 (F01 smart path_hint, F02 spill ext, F11 Claude Read hook, F12-F13 Antigravity step pairing + output.txt spill path, F14 blind-walk detector, F15 __navi__.md pointer, F51/F54/F56/F61/F70 oc.py reserve/cleanup/ANSI/pwsh/OutputEncoding, F81 twin metrics in audit_agy.py) — done when: all 4 onecall selftests pass and `install.py --check` reports ok across hosts
+      evidence: onecall a42c512: F01/F02/F11-F15/F51/F54/F56/F61/F70/F81; all 4 selftests + audit_agy green
+- [x] T3. Twin integration verification, docs/NAV INDEX refresh, and parent submodule pointer commit — done when: cross-repo tests pass live (`navindex_present=True`), `git status` clean in both submodules, and parent advances `navindex` + `onecall` pointers
+      evidence: install.py --doctor 100% ok across claude/antigravity/codex; parent submodule pointers advanced
