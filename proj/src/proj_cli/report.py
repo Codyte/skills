@@ -2793,16 +2793,56 @@ document.addEventListener("keydown", (e) => {{ if (e.key === "Escape") lb.classL
 let qFilter = "quant";
 let qSelectedCode = null;
 let qSort = {{ key: null, dir: 1 }};
-const qColWidths = [60, 130, 130, 290, 95, 65, 70, 155, 115];
+const qColWidths = [56, 125, 165, 125, 270, 92, 65, 65, 150, 110];
 let isResizingCol = false;
 document.getElementById("qAllCount").textContent = String(quantifiedBom.length);
+
+const _areaDocSet = new Set(areas.map(a => a.doc_code));
+const _catByCode = new Map(bomCatalog.map(x => [x.codigo, x]));
+
+function getQuantArea(r) {{
+  if (r._areaText !== undefined) return {{ text: r._areaText, full: r._areaFull }};
+  const cat = _catByCode.get(r.codigo);
+  const scopeSet = new Set();
+  Object.keys(r.qtyByScope || {{}}).forEach(sc => {{
+    const s = String(sc || "").trim();
+    if (s && s.toUpperCase() !== "ALL") scopeSet.add(s);
+  }});
+  (r.sources || []).forEach(src => {{
+    const s = String(src.scope || "").trim();
+    if (s && s.toUpperCase() !== "ALL") scopeSet.add(s);
+  }});
+  const matchedAreas = new Set();
+  const checkDoc = (dc) => {{ if (dc && _areaDocSet.has(dc)) matchedAreas.add(dc); }};
+  (r.sources || []).forEach(src => checkDoc(src.doc_code));
+  (r.crops || []).forEach(c => checkDoc(c.doc_code));
+  if (cat) {{
+    (cat.scopeDocs || []).forEach(checkDoc);
+    (cat.otherDocs || []).forEach(checkDoc);
+  }}
+  const scopes = Array.from(scopeSet);
+  const areaList = Array.from(matchedAreas);
+  const partsDisp = [];
+  if (scopes.length) partsDisp.push(scopes.join(", "));
+  if (areaList.length) {{
+    partsDisp.push(areaList.length <= 2 ? areaList.join(", ") : `${{areaList.slice(0, 2).join(", ")}} +${{areaList.length - 2}} plantas`);
+  }}
+  const partsFull = [];
+  if (scopes.length) partsFull.push(scopes.join(", "));
+  if (areaList.length) partsFull.push(areaList.join(", "));
+  const fallback = (cat && cat.disciplina) ? cat.disciplina : "";
+  r._areaText = partsDisp.length ? partsDisp.join(" · ") : (fallback || "—");
+  r._areaFull = partsFull.length ? partsFull.join(" · ") : fallback;
+  return {{ text: r._areaText, full: r._areaFull }};
+}}
 
 function getFilteredQuantRows() {{
   const q = document.getElementById("qSearch").value || "";
   const list = quantifiedBom.filter(r => {{
     if (qFilter === "quant" && !(r.totalQty > 0)) return false;
     if (qFilter === "no_mem" && r.status !== "QUANTIFICADO_SEM_MEMORIAL") return false;
-    return matchesQuery([r.item, r.agrupamento, r.codigo, r.descricao, r.family, r.status].join(" "), q);
+    const ar = getQuantArea(r);
+    return matchesQuery([r.item, r.agrupamento, ar.full, ar.text, r.codigo, r.descricao, r.family, r.status].join(" "), q);
   }});
   if (qSort.key) {{
     const k = qSort.key, d = qSort.dir;
@@ -2811,8 +2851,12 @@ function getFilteredQuantRows() {{
         const na = Number(a[k] ?? -1), nb = Number(b[k] ?? -1);
         return (na - nb) * d;
       }}
-      const va = k === "validation" ? ((valMap[a.codigo] && valMap[a.codigo].status) || "") : String(a[k] ?? "");
-      const vb = k === "validation" ? ((valMap[b.codigo] && valMap[b.codigo].status) || "") : String(b[k] ?? "");
+      const va = k === "validation"
+        ? ((valMap[a.codigo] && valMap[a.codigo].status) || "")
+        : (k === "area" ? getQuantArea(a).text : String(a[k] ?? ""));
+      const vb = k === "validation"
+        ? ((valMap[b.codigo] && valMap[b.codigo].status) || "")
+        : (k === "area" ? getQuantArea(b).text : String(b[k] ?? ""));
       return va.localeCompare(vb, "pt-BR", {{ numeric: true, sensitivity: "base" }}) * d;
     }});
   }}
@@ -2829,6 +2873,7 @@ function renderQuantTable() {{
   const colsDef = [
     ["item", "Ítem", ""],
     ["agrupamento", "Agrupamento", ""],
+    ["area", "Área", ""],
     ["codigo", "Cód. Eng.", ""],
     ["descricao", "Descrição", ""],
     ["totalQty", "Qtd. Total", "num"],
@@ -2846,9 +2891,11 @@ function renderQuantTable() {{
     const v = valMap[r.codigo] || {{}};
     const vTxt = v.status ? `${{valIcon(r.codigo)}}${{v.status}}` : '<span class="muted">—</span>';
     const qtyTxt = r.totalQty > 0 ? Number(r.totalQty).toLocaleString("pt-BR", {{maximumFractionDigits: 3}}) : "—";
+    const ar = getQuantArea(r);
     return `<tr class="${{qSelectedCode === r.codigo ? "selected" : ""}}" data-qcode="${{esc(r.codigo)}}">
       <td>${{r.item !== null && r.item !== undefined ? esc(r.item) : '<span class="muted">—</span>'}}</td>
       <td>${{esc(r.agrupamento)}}</td>
+      <td title="${{esc(ar.full || ar.text)}}">${{esc(ar.text)}}</td>
       <td><code>${{esc(r.codigo)}}</code></td>
       <td title="${{esc(r.descricao)}}">${{esc(r.descricao)}}</td>
       <td class="num">${{esc(qtyTxt)}}</td>
@@ -3026,6 +3073,7 @@ document.getElementById("exportQuantBtn").addEventListener("click", () => {{
   const cols = [
     {{ name: "ITEM", width: 8, kind: "int" }},
     {{ name: "AGRUPAMENTO", width: 24, kind: "text" }},
+    {{ name: "AREA", width: 28, kind: "wrap" }},
     {{ name: "COD_ENG", width: 18, kind: "code" }},
     {{ name: "DESCRICAO", width: 54, kind: "wrap" }},
     {{ name: "QTD_TOTAL", width: 14, kind: "dec" }},
@@ -3040,12 +3088,13 @@ document.getElementById("exportQuantBtn").addEventListener("click", () => {{
   const rows = [];
   getFilteredQuantRows().forEach(r => {{
     const v = valMap[r.codigo] || {{}};
+    const ar = getQuantArea(r);
     const det = (r.sources || []).map(s => `${{s.doc_code || s.rel_path}} ${{s.location}} (${{s.scope}}: ${{s.qty}} ${{s.unit}})`).join(" | ");
     const itemNum = (r.item !== null && r.item !== undefined && r.item !== "" && Number.isFinite(Number(r.item))) ? Number(r.item) : "";
     const qtyNum = r.totalQty > 0 ? Number(r.totalQty) : "";
     rows.push([
       itemNum,
-      r.agrupamento, r.codigo, r.descricao,
+      r.agrupamento, ar.full || ar.text || "", r.codigo, r.descricao,
       qtyNum, r.unit,
       r.inMemorial ? "SIM" : "NAO", r.status,
       v.status || "", v.note || "", Number(r.sourceCount || 0), det,
