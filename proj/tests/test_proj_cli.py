@@ -1405,6 +1405,8 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertIn("Exportar Validação (Excel)", html_text)
             self.assertIn("Exportar Lista Quantificada (Excel)", html_text)
             self.assertIn("function buildStyledXlsx", html_text)
+            for g_needle in ('data-mode="graph"', "graphView", "graphCanvas", "buildDocGraph", "buildEgoGraph"):
+                self.assertIn(g_needle, html_text)
 
             if not shutil.which("node"):
                 return

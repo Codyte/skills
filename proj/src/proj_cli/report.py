@@ -1419,7 +1419,18 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .mode-btn.active {{ background: #2563eb; border-color: #60a5fa; color: #fff; }}
   .bom7002-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 420px; min-height: 0; }}
   .bom7002-view.active {{ display: grid; }}
-  @media (max-width: 1100px) {{ .bom7002-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
+  .graph-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 380px; min-height: 0; }}
+  .graph-view.active {{ display: grid; }}
+  @media (max-width: 1100px) {{ .bom7002-view.active, .graph-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
+  .g-stage {{ flex: 1; position: relative; min-height: 360px; background: #f8fafc; overflow: hidden; }}
+  .g-stage canvas {{ width: 100%; height: 100%; display: block; cursor: grab; }}
+  .g-stage canvas.dragging {{ cursor: grabbing; }}
+  .g-stage canvas.pointer {{ cursor: pointer; }}
+  .g-legend {{ padding: 7px 12px; border-top: 1px solid var(--soft); background: #fff; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 11.5px; flex-shrink: 0; }}
+  .g-leg-btn {{ display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 3px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer; color: #334155; }}
+  .g-leg-btn.off {{ opacity: .4; text-decoration: line-through; }}
+  .g-swatch {{ width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }}
+  .g-stats {{ margin-left: auto; color: var(--muted); font-size: 11.5px; }}
   .toast {{ position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #0f172a; color: #f8fafc; padding: 9px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; box-shadow: 0 4px 16px rgba(15,23,42,.35); opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 10000; max-width: 90vw; text-align: center; }}
   .toast.show {{ opacity: 1; }}
   .crumb-bar {{ display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: 13px; }}
@@ -1490,6 +1501,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   <div class="mode-switch">
     <button class="mode-btn active" data-mode="explorer">🌳 Explorador por Área</button>
     <button class="mode-btn" data-mode="bom7002">📋 Lista de Materiais (7002 + Quantidades)</button>
+    <button class="mode-btn" data-mode="graph">🕸️ Grafo de Links</button>
   </div>
   <div class="kpis" id="kpiBar"></div>
   <button class="kpi-btn" id="valProgressPill" title="Itens do Memorial validados manualmente"><span>Validados</span><strong id="valCount">0</strong></button>
@@ -1535,6 +1547,33 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   <aside class="pane">
     <div class="pane-head"><strong id="qDetailTitle">Detalhamento de Quantidades (&amp;CR-E-LB 7002)</strong></div>
     <div class="pane-body" id="qDetailPane"><div class="empty">Clique em qualquer item da tabela para ver a composição de quantidades por documento e validar.</div></div>
+  </aside>
+</div>
+<div class="graph-view" id="graphView">
+  <section class="pane">
+    <div class="q-toolbar">
+      <button class="q-pill active" data-glens="docs">Mapa de Documentos</button>
+      <button class="q-pill" data-glens="ego">Vizinhança (1-hop)</button>
+      <button class="q-pill" id="gOnlyMissingBtn" title="Mostrar apenas documentos ligados a faltantes">Só com faltantes</button>
+      <input type="search" id="gSearch" placeholder="Buscar doc, TAG, código 7002 (Enter para focar)..." style="flex:1;min-width:190px;">
+      <button type="button" class="crumb-back" id="gZoomOut" title="Reduzir zoom">−</button>
+      <button type="button" class="crumb-back" id="gZoomFit" title="Ajustar grafo na tela">Ajustar</button>
+      <button type="button" class="crumb-back" id="gZoomIn" title="Ampliar zoom">+</button>
+    </div>
+    <div class="g-stage" id="gStage"><canvas id="graphCanvas"></canvas></div>
+    <div class="g-legend" id="gLegend">
+      <button type="button" class="g-leg-btn" data-gtype="area"><span class="g-swatch" style="background:#2563eb"></span>Área</button>
+      <button type="button" class="g-leg-btn" data-gtype="lc"><span class="g-swatch" style="background:#16a34a"></span>LC</button>
+      <button type="button" class="g-leg-btn" data-gtype="typical"><span class="g-swatch" style="background:#7c3aed"></span>Típico</button>
+      <button type="button" class="g-leg-btn" data-gtype="other"><span class="g-swatch" style="background:#0d9488"></span>Outro</button>
+      <button type="button" class="g-leg-btn" data-gtype="missing"><span class="g-swatch" style="background:#dc2626"></span>Faltante</button>
+      <span class="g-stats" id="gStats"></span>
+    </div>
+  </section>
+  <div class="pane-splitter" id="graphSplitter" title="Arraste para redimensionar"></div>
+  <aside class="pane">
+    <div class="pane-head"><strong id="gDetailTitle">Inspetor do Grafo</strong></div>
+    <div class="pane-body" id="gDetailPane"><div class="empty">Clique em qualquer nó do grafo para ver conexões e abrir no Explorador. Duplo clique foca a vizinhança (1-hop).</div></div>
   </aside>
 </div>
 <div class="toast" id="toast"></div>
@@ -2965,14 +3004,20 @@ document.querySelectorAll(".mode-btn").forEach(btn => {{
     const mode = btn.dataset.mode;
     document.querySelectorAll(".mode-btn").forEach(b => b.classList.toggle("active", b === btn));
     const isBom = mode === "bom7002";
-    document.getElementById("explorerView").style.display = isBom ? "none" : "grid";
+    const isGraph = mode === "graph";
+    document.getElementById("explorerView").style.display = (!isBom && !isGraph) ? "grid" : "none";
     document.getElementById("bom7002View").classList.toggle("active", isBom);
+    document.getElementById("graphView").classList.toggle("active", isGraph);
     if (isBom) {{
       renderQuantTable();
       if (!qSelectedCode) {{
         const first = getFilteredQuantRows()[0];
         if (first) {{ qSelectedCode = first.codigo; renderQuantTable(); renderQuantDetail(qSelectedCode); }}
       }}
+    }}
+    if (isGraph) {{
+      ensureGraphInit();
+      requestAnimationFrame(() => {{ resizeGraphCanvas(); fitGraphView(); drawGraph(); }});
     }}
   }});
 }});
@@ -2984,6 +3029,856 @@ document.querySelectorAll(".q-pill[data-qfilter]").forEach(btn => {{
   }});
 }});
 document.getElementById("qSearch").addEventListener("input", renderQuantTable);
+
+// ---- Interactive Offline Link Graph (Canvas HiDPI, Doc Map & 1-hop Ego View) ----
+const G_COLORS = {{
+  area: "#2563eb",
+  lc: "#16a34a",
+  typical: "#7c3aed",
+  other: "#0d9488",
+  missing: "#dc2626",
+  tag: "#d97706",
+  bom: "#0284c7",
+}};
+const G_LABELS = {{
+  area: "Área / Planta",
+  lc: "Lista de Cabos",
+  typical: "Típico",
+  other: "Outro Doc",
+  missing: "Doc Faltante",
+  tag: "TAG",
+  bom: "Material 7002",
+}};
+
+const gState = {{
+  inited: false,
+  lens: "docs",
+  onlyMissing: false,
+  hiddenTypes: new Set(),
+  searchQuery: "",
+  egoCenterId: null,
+  selectedId: null,
+  hoveredId: null,
+  nodes: [],
+  edges: [],
+  nodeById: new Map(),
+  cam: {{ x: 0, y: 0, scale: 1 }},
+  dragNode: null,
+  panning: false,
+  dragMoved: false,
+  lastPtr: {{ x: 0, y: 0 }},
+}};
+
+const areaByDocCode = new Map(areas.map(a => [a.doc_code, a]));
+
+function _docMetaByCode(code) {{
+  const a = areaByDocCode.get(code);
+  if (a) return {{ rel_path: a.rel_path || "", fileUri: a.fileUri || "", doc_title: a.doc_title || "" }};
+  const lk = docLinks[code];
+  if (lk) return {{ rel_path: lk.rel_path || "", fileUri: lk.fileUri || "", doc_title: lk.doc_title || "" }};
+  return {{ rel_path: "", fileUri: "", doc_title: "" }};
+}}
+
+function buildDocGraph() {{
+  const nodesMap = new Map();
+  const edgesMap = new Map();
+  const addNode = (id, type, label, extra = {{}}) => {{
+    if (!nodesMap.has(id)) {{
+      nodesMap.set(id, {{ id, type, label, degree: 0, x: 0, y: 0, ...extra }});
+    }}
+    return nodesMap.get(id);
+  }};
+  const addEdge = (src, dst, kind, tagSample) => {{
+    if (src === dst || !nodesMap.has(src) || !nodesMap.has(dst)) return;
+    const key = src < dst ? `${{src}}||${{dst}}||${{kind}}` : `${{dst}}||${{src}}||${{kind}}`;
+    if (!edgesMap.has(key)) {{
+      edgesMap.set(key, {{ source: src, target: dst, kind, weight: 0, samples: [], label: "" }});
+    }}
+    const e = edgesMap.get(key);
+    e.weight += 1;
+    if (tagSample && e.samples.length < 6 && !e.samples.includes(tagSample)) e.samples.push(tagSample);
+  }};
+
+  const docNodeId = (code, fallbackType) => {{
+    if (areaByDocCode.has(code)) return "area:" + code;
+    if (nodesMap.has("lc:" + code)) return "lc:" + code;
+    if (nodesMap.has("typical:" + code)) return "typical:" + code;
+    if (nodesMap.has("other:" + code)) return "other:" + code;
+    return `${{fallbackType}}:${{code}}`;
+  }};
+
+  areas.forEach(a => {{
+    addNode("area:" + a.doc_code, "area", a.doc_code, {{
+      subtitle: a.doc_title || a.rel_path,
+      rel_path: a.rel_path || "",
+      fileUri: a.fileUri || "",
+      tagCount: a.tagCount || 0,
+      orphanCount: a.orphanCount || 0,
+      navType: "area",
+      navId: a.rel_path,
+    }});
+  }});
+
+  trace.forEach(t => {{
+    (t.cableLists || []).forEach(c => {{
+      const dm = _docMetaByCode(c);
+      addNode("lc:" + c, "lc", c, {{ subtitle: dm.doc_title || dm.rel_path, rel_path: dm.rel_path, fileUri: dm.fileUri }});
+    }});
+    (t.typicals || []).forEach(c => {{
+      const dm = _docMetaByCode(c);
+      addNode("typical:" + c, "typical", c, {{ subtitle: dm.doc_title || dm.rel_path, rel_path: dm.rel_path, fileUri: dm.fileUri }});
+    }});
+    (t.otherDocs || []).forEach(c => {{
+      if (areaByDocCode.has(c)) return;
+      const dm = _docMetaByCode(c);
+      addNode("other:" + c, "other", c, {{ subtitle: dm.doc_title || dm.rel_path, rel_path: dm.rel_path, fileUri: dm.fileUri }});
+    }});
+  }});
+
+  quantifiedBom.forEach(q => {{
+    (q.sources || []).forEach(s => {{
+      const dc = s.doc_code || "";
+      if (!dc || areaByDocCode.has(dc)) return;
+      const up = dc.toUpperCase();
+      if (up.includes("-LC ") || up.includes("-LC-")) {{
+        addNode("lc:" + dc, "lc", dc, {{ subtitle: s.rel_path || "", rel_path: s.rel_path || "", fileUri: s.fileUri || "" }});
+      }} else if (up.includes("-ZH ") || up.includes("-ZH-")) {{
+        addNode("typical:" + dc, "typical", dc, {{ subtitle: s.rel_path || "", rel_path: s.rel_path || "", fileUri: s.fileUri || "" }});
+      }} else {{
+        addNode("other:" + dc, "other", dc, {{ subtitle: s.rel_path || "", rel_path: s.rel_path || "", fileUri: s.fileUri || "" }});
+      }}
+    }});
+  }});
+
+  trace.forEach(t => {{
+    const aIds = (t.areas || []).map(c => "area:" + c).filter(id => nodesMap.has(id));
+    const lcIds = (t.cableLists || []).map(c => "lc:" + c).filter(id => nodesMap.has(id));
+    const tyIds = (t.typicals || []).map(c => "typical:" + c).filter(id => nodesMap.has(id));
+    const odIds = (t.otherDocs || []).map(c => docNodeId(c, "other")).filter(id => nodesMap.has(id));
+    aIds.forEach(aid => {{
+      lcIds.forEach(lid => addEdge(aid, lid, "trace", t.tag));
+      tyIds.forEach(tid => addEdge(aid, tid, "trace", t.tag));
+      odIds.forEach(oid => addEdge(aid, oid, "trace", t.tag));
+    }});
+    lcIds.forEach(lid => {{
+      tyIds.forEach(tid => addEdge(lid, tid, "trace", t.tag));
+    }});
+  }});
+
+  missingRefs.forEach(r => {{
+    const mid = "missing:" + r.docRef;
+    addNode(mid, "missing", r.docRef, {{
+      subtitle: `Citado em ${{r.citationCount || 0}} local(is)`,
+      navType: "missing",
+      navId: r.docRef,
+    }});
+    (r.citedInLinks || []).forEach(l => {{
+      const dc = l.doc_code || "";
+      if (!dc) return;
+      const cid = docNodeId(dc, "other");
+      if (!nodesMap.has(cid)) {{
+        addNode(cid, "other", dc, {{ subtitle: l.doc_title || l.rel_path || "", rel_path: l.rel_path || "", fileUri: l.fileUri || "" }});
+      }}
+      addEdge(cid, mid, "missing", r.docRef);
+    }});
+  }});
+
+  const edges = Array.from(edgesMap.values());
+  edges.forEach(e => {{
+    const s = nodesMap.get(e.source), d = nodesMap.get(e.target);
+    if (s) s.degree++;
+    if (d) d.degree++;
+    e.label = e.kind === "missing" ? "Faltante" : `${{e.weight}} TAG${{e.weight > 1 ? "s" : ""}}`;
+  }});
+
+  let nodes = Array.from(nodesMap.values()).filter(n => n.type !== "other" || n.degree > 0);
+  const keptIds = new Set(nodes.map(n => n.id));
+  const keptEdges = edges.filter(e => keptIds.has(e.source) && keptIds.has(e.target));
+  return {{ nodes, edges: keptEdges }};
+}}
+
+function buildEgoGraph(centerId) {{
+  const nodesMap = new Map();
+  const edges = [];
+  const addNode = (id, type, label, extra = {{}}) => {{
+    if (!nodesMap.has(id)) nodesMap.set(id, {{ id, type, label, degree: 0, x: 0, y: 0, ...extra }});
+    return nodesMap.get(id);
+  }};
+  const addEdge = (src, dst, kind, label) => {{
+    if (src === dst || !nodesMap.has(src) || !nodesMap.has(dst)) return;
+    if (edges.some(e => (e.source === src && e.target === dst) || (e.source === dst && e.target === src))) return;
+    edges.push({{ source: src, target: dst, kind, weight: 1, label: label || "", samples: [] }});
+    nodesMap.get(src).degree++;
+    nodesMap.get(dst).degree++;
+  }};
+
+  const MAX_NEIGHBORS = 45;
+  const canAdd = () => nodesMap.size <= MAX_NEIGHBORS;
+  const [prefix, ...rest] = String(centerId || "").split(":");
+  const key = rest.join(":");
+
+  if (prefix === "tag") {{
+    const t = traceByTag.get(key);
+    if (!t) return buildDocGraph();
+    const cid = "tag:" + t.tag;
+    addNode(cid, "tag", t.tag, {{ subtitle: t.meaning || "", navType: "tag", navId: t.tag, isCenter: true }});
+    (t.areas || []).forEach(c => {{
+      if (!canAdd()) return;
+      const a = areaByDocCode.get(c);
+      addNode("area:" + c, "area", c, {{ subtitle: (a && a.doc_title) || "", rel_path: (a && a.rel_path) || "", fileUri: (a && a.fileUri) || "", navType: "area", navId: (a && a.rel_path) || "" }});
+      addEdge(cid, "area:" + c, "trace", "Planta");
+    }});
+    (t.cableLists || []).forEach(c => {{
+      if (!canAdd()) return;
+      const dm = _docMetaByCode(c);
+      addNode("lc:" + c, "lc", c, {{ subtitle: dm.doc_title, rel_path: dm.rel_path, fileUri: dm.fileUri }});
+      addEdge(cid, "lc:" + c, "trace", "LC");
+    }});
+    (t.typicals || []).forEach(c => {{
+      if (!canAdd()) return;
+      const dm = _docMetaByCode(c);
+      addNode("typical:" + c, "typical", c, {{ subtitle: dm.doc_title, rel_path: dm.rel_path, fileUri: dm.fileUri }});
+      addEdge(cid, "typical:" + c, "trace", "Típico");
+    }});
+    const tagDocs = new Set([...(t.areas || []), ...(t.cableLists || []), ...(t.typicals || [])]);
+    quantifiedBom.filter(q => q.totalQty > 0 && (q.sources || []).some(s => tagDocs.has(s.doc_code))).slice(0, 12).forEach(q => {{
+      if (!canAdd()) return;
+      addNode("bom:" + q.codigo, "bom", q.codigo, {{ subtitle: q.descricao || "", navType: "bom7002", navId: q.codigo }});
+      addEdge(cid, "bom:" + q.codigo, "bom", `${{q.totalQty}} ${{q.unit}}`);
+    }});
+  }} else if (prefix === "bom") {{
+    const q = quantifiedBom.find(x => x.codigo === key);
+    if (!q) return buildDocGraph();
+    const cid = "bom:" + q.codigo;
+    addNode(cid, "bom", q.codigo, {{ subtitle: q.descricao || "", navType: "bom7002", navId: q.codigo, isCenter: true }});
+    (q.sources || []).forEach(s => {{
+      if (!canAdd()) return;
+      const dc = s.doc_code || s.rel_path || "";
+      if (!dc) return;
+      const up = dc.toUpperCase();
+      const ntype = areaByDocCode.has(dc) ? "area" : (up.includes("-LC") ? "lc" : (up.includes("-ZH") ? "typical" : "other"));
+      const nid = `${{ntype}}:${{dc}}`;
+      addNode(nid, ntype, dc, {{ subtitle: s.rel_path || "", rel_path: s.rel_path || "", fileUri: s.fileUri || "", navType: ntype === "area" ? "area" : "", navId: ntype === "area" ? s.rel_path : "" }});
+      addEdge(cid, nid, "bom", `${{s.qty}} ${{s.unit}}`);
+    }});
+  }} else if (prefix === "missing") {{
+    const r = missingRefByCode.get(key);
+    if (!r) return buildDocGraph();
+    const cid = "missing:" + r.docRef;
+    addNode(cid, "missing", r.docRef, {{ subtitle: `Faltante (${{r.citationCount || 0}} cit.)`, navType: "missing", navId: r.docRef, isCenter: true }});
+    (r.citedInLinks || []).forEach(l => {{
+      if (!canAdd()) return;
+      const dc = l.doc_code || l.rel_path || "";
+      if (!dc) return;
+      const ntype = areaByDocCode.has(dc) ? "area" : "other";
+      const nid = `${{ntype}}:${{dc}}`;
+      addNode(nid, ntype, dc, {{ subtitle: l.doc_title || l.rel_path || "", rel_path: l.rel_path || "", fileUri: l.fileUri || "", navType: ntype === "area" ? "area" : "", navId: ntype === "area" ? l.rel_path : "" }});
+      addEdge(cid, nid, "missing", "Citado em");
+    }});
+  }} else {{
+    // Document center: area / lc / typical / other
+    const docCode = key;
+    const dm = _docMetaByCode(docCode);
+    const ctype = areaByDocCode.has(docCode) ? "area" : (prefix || "other");
+    const cid = `${{ctype}}:${{docCode}}`;
+    const aObj = areaByDocCode.get(docCode);
+    addNode(cid, ctype, docCode, {{
+      subtitle: dm.doc_title || dm.rel_path,
+      rel_path: dm.rel_path,
+      fileUri: dm.fileUri,
+      navType: aObj ? "area" : "",
+      navId: aObj ? aObj.rel_path : "",
+      isCenter: true,
+    }});
+    // Connected docs from doc graph
+    const dg = buildDocGraph();
+    const dgMap = new Map(dg.nodes.map(n => [n.id, n]));
+    dg.edges.forEach(e => {{
+      if (!canAdd()) return;
+      if (e.source === cid || e.target === cid) {{
+        const oid = e.source === cid ? e.target : e.source;
+        const on = dgMap.get(oid);
+        if (on) {{
+          addNode(on.id, on.type, on.label, {{ ...on, degree: 0 }});
+          addEdge(cid, on.id, e.kind, e.label);
+        }}
+      }}
+    }});
+    // Direct TAGs in this document
+    const relTags = aObj ? (aObj.tags || []) : trace.filter(t => (t.cableLists || []).includes(docCode) || (t.typicals || []).includes(docCode) || (t.otherDocs || []).includes(docCode));
+    relTags.slice(0, 18).forEach(t => {{
+      if (!canAdd()) return;
+      addNode("tag:" + t.tag, "tag", t.tag, {{ subtitle: t.meaning || "", navType: "tag", navId: t.tag }});
+      addEdge(cid, "tag:" + t.tag, "trace", t.status || "TAG");
+    }});
+    // Direct BOM items quantified in this document
+    quantifiedBom.filter(q => (q.sources || []).some(s => s.doc_code === docCode)).slice(0, 14).forEach(q => {{
+      if (!canAdd()) return;
+      const src = (q.sources || []).find(s => s.doc_code === docCode);
+      addNode("bom:" + q.codigo, "bom", q.codigo, {{ subtitle: q.descricao || "", navType: "bom7002", navId: q.codigo }});
+      addEdge(cid, "bom:" + q.codigo, "bom", src ? `${{src.qty}} ${{src.unit}}` : `${{q.totalQty}} ${{q.unit}}`);
+    }});
+  }}
+  return {{ nodes: Array.from(nodesMap.values()), edges }};
+}}
+
+function layoutGraph(nodes, edges, isEgo) {{
+  if (!nodes.length) return;
+  if (isEgo) {{
+    const center = nodes.find(n => n.isCenter) || nodes[0];
+    center.x = 0;
+    center.y = 0;
+    const others = nodes.filter(n => n !== center);
+    const typeOrder = {{ area: 0, lc: 1, typical: 2, other: 3, missing: 4, bom: 5, tag: 6 }};
+    others.sort((a, b) => (typeOrder[a.type] ?? 9) - (typeOrder[b.type] ?? 9) || a.label.localeCompare(b.label));
+    const n = others.length;
+    const ring1 = n <= 18 ? n : Math.ceil(n * 0.45);
+    others.forEach((nd, i) => {{
+      const inner = i < ring1;
+      const count = inner ? ring1 : (n - ring1);
+      const idx = inner ? i : (i - ring1);
+      const rad = inner ? Math.max(190, count * 16) : Math.max(320, count * 17);
+      const ang = (2 * Math.PI * idx) / Math.max(1, count) - Math.PI / 2;
+      nd.x = Math.cos(ang) * rad;
+      nd.y = Math.sin(ang) * rad;
+    }});
+    return;
+  }}
+
+  // Deterministic column-seeded init + 120 fast force-directed iterations
+  const cols = {{ area: -360, lc: -90, typical: 180, other: 390, missing: 40 }};
+  const buckets = {{}};
+  nodes.forEach(n => {{
+    const b = buckets[n.type] || (buckets[n.type] = []);
+    b.push(n);
+  }});
+  Object.entries(buckets).forEach(([tp, list]) => {{
+    list.sort((a, b) => b.degree - a.degree || a.label.localeCompare(b.label));
+    const cx = cols[tp] ?? 0;
+    const step = tp === "missing" ? 95 : 68;
+    list.forEach((n, idx) => {{
+      if (tp === "missing") {{
+        n.x = cx + (idx - (list.length - 1) / 2) * step;
+        n.y = -320 - (idx % 2) * 55;
+      }} else {{
+        n.x = cx + ((idx % 2) - 0.5) * 45;
+        n.y = (idx - (list.length - 1) / 2) * step;
+      }}
+      n.vx = 0;
+      n.vy = 0;
+    }});
+  }});
+
+  const nMap = new Map(nodes.map(n => [n.id, n]));
+  const N = nodes.length;
+  const kRep = 42000;
+  const kAttr = 0.012;
+  const restLen = 175;
+  for (let iter = 0; iter < 120; iter++) {{
+    const cool = 1 - iter / 130;
+    for (let i = 0; i < N; i++) {{
+      const a = nodes[i];
+      for (let j = i + 1; j < N; j++) {{
+        const b = nodes[j];
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        let d2 = dx * dx + dy * dy + 25;
+        const d = Math.sqrt(d2);
+        const f = (kRep / d2) * cool;
+        const fx = (dx / d) * f;
+        const fy = (dy / d) * f;
+        a.vx += fx; a.vy += fy;
+        b.vx -= fx; b.vy -= fy;
+      }}
+    }}
+    for (const e of edges) {{
+      const a = nMap.get(e.source), b = nMap.get(e.target);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const f = (d - restLen) * kAttr * cool;
+      const fx = (dx / d) * f;
+      const fy = (dy / d) * f;
+      a.vx += fx; a.vy += fy;
+      b.vx -= fx; b.vy -= fy;
+    }}
+    for (const n of nodes) {{
+      n.vx = (n.vx - n.x * 0.002) * 0.65;
+      n.vy = (n.vy - n.y * 0.002) * 0.65;
+      n.x += Math.max(-28, Math.min(28, n.vx));
+      n.y += Math.max(-28, Math.min(28, n.vy));
+    }}
+  }}
+}}
+
+function rebuildGraph() {{
+  const raw = (gState.lens === "ego" && gState.egoCenterId) ? buildEgoGraph(gState.egoCenterId) : buildDocGraph();
+  let nodes = raw.nodes.filter(n => !gState.hiddenTypes.has(n.type));
+  let kept = new Set(nodes.map(n => n.id));
+  let edges = raw.edges.filter(e => kept.has(e.source) && kept.has(e.target));
+
+  if (gState.lens === "docs" && gState.onlyMissing) {{
+    const missIds = new Set(nodes.filter(n => n.type === "missing").map(n => n.id));
+    const keepMiss = new Set(missIds);
+    edges.forEach(e => {{
+      if (missIds.has(e.source) || missIds.has(e.target)) {{
+        keepMiss.add(e.source);
+        keepMiss.add(e.target);
+      }}
+    }});
+    nodes = nodes.filter(n => keepMiss.has(n.id));
+    edges = edges.filter(e => keepMiss.has(e.source) && keepMiss.has(e.target));
+  }}
+
+  layoutGraph(nodes, edges, gState.lens === "ego");
+  gState.nodes = nodes;
+  gState.edges = edges;
+  gState.nodeById = new Map(nodes.map(n => [n.id, n]));
+  if (gState.selectedId && !gState.nodeById.has(gState.selectedId)) {{
+    gState.selectedId = (gState.lens === "ego" && gState.egoCenterId && gState.nodeById.has(gState.egoCenterId)) ? gState.egoCenterId : null;
+  }}
+  const st = document.getElementById("gStats");
+  if (st) st.textContent = `${{nodes.length}} nós · ${{edges.length}} links`;
+  fitGraphView();
+  drawGraph();
+  renderGraphDetail();
+}}
+
+function resizeGraphCanvas() {{
+  const stage = document.getElementById("gStage");
+  const cv = document.getElementById("graphCanvas");
+  if (!stage || !cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(300, stage.clientWidth);
+  const h = Math.max(260, stage.clientHeight);
+  cv.width = Math.round(w * dpr);
+  cv.height = Math.round(h * dpr);
+}}
+
+function fitGraphView() {{
+  const stage = document.getElementById("gStage");
+  if (!stage || !gState.nodes.length) return;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  gState.nodes.forEach(n => {{
+    if (n.x < minX) minX = n.x;
+    if (n.x > maxX) maxX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.y > maxY) maxY = n.y;
+  }});
+  const w = Math.max(300, stage.clientWidth);
+  const h = Math.max(260, stage.clientHeight);
+  const spanX = Math.max(200, maxX - minX + 180);
+  const spanY = Math.max(200, maxY - minY + 140);
+  gState.cam.scale = Math.max(0.22, Math.min(1.6, Math.min(w / spanX, h / spanY)));
+  gState.cam.x = w / 2 - ((minX + maxX) / 2) * gState.cam.scale;
+  gState.cam.y = h / 2 - ((minY + maxY) / 2) * gState.cam.scale;
+}}
+
+function screenToWorld(sx, sy) {{
+  return {{
+    x: (sx - gState.cam.x) / gState.cam.scale,
+    y: (sy - gState.cam.y) / gState.cam.scale,
+  }};
+}}
+
+function nodeRadius(n) {{
+  if (n.isCenter) return 18;
+  return Math.max(9, Math.min(20, 8 + Math.sqrt(n.degree || 0) * 2.6));
+}}
+
+function hitTestGraph(sx, sy) {{
+  const pt = screenToWorld(sx, sy);
+  for (let i = gState.nodes.length - 1; i >= 0; i--) {{
+    const n = gState.nodes[i];
+    const r = nodeRadius(n) + 5 / gState.cam.scale;
+    const dx = pt.x - n.x, dy = pt.y - n.y;
+    if (dx * dx + dy * dy <= r * r) return n;
+  }}
+  return null;
+}}
+
+function drawGraph() {{
+  const cv = document.getElementById("graphCanvas");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  if (!ctx) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.width / dpr;
+  const h = cv.height / dpr;
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.translate(gState.cam.x, gState.cam.y);
+  ctx.scale(gState.cam.scale, gState.cam.scale);
+
+  const sel = gState.selectedId;
+  const selNeighbors = new Set();
+  if (sel) {{
+    selNeighbors.add(sel);
+    gState.edges.forEach(e => {{
+      if (e.source === sel) selNeighbors.add(e.target);
+      if (e.target === sel) selNeighbors.add(e.source);
+    }});
+  }}
+  const q = gState.searchQuery.trim();
+  const matchSet = new Set();
+  if (q) {{
+    gState.nodes.forEach(n => {{
+      if (matchesQuery(`${{n.label}} ${{n.subtitle || ""}}`, q)) matchSet.add(n.id);
+    }});
+  }}
+
+  // Draw edges
+  for (const e of gState.edges) {{
+    const a = gState.nodeById.get(e.source);
+    const b = gState.nodeById.get(e.target);
+    if (!a || !b) continue;
+    const incident = !sel || e.source === sel || e.target === sel;
+    ctx.save();
+    ctx.globalAlpha = incident ? (e.kind === "missing" ? 0.85 : 0.65) : 0.1;
+    ctx.strokeStyle = e.kind === "missing" ? "#dc2626" : (e.kind === "bom" ? "#0284c7" : "#64748b");
+    ctx.lineWidth = Math.max(1.1, Math.min(4.5, 1 + Math.log2((e.weight || 1) + 1) * 0.9)) / Math.sqrt(gState.cam.scale);
+    if (e.kind === "missing") ctx.setLineDash([6 / gState.cam.scale, 4 / gState.cam.scale]);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    if (e.label && (gState.lens === "ego" || (sel && incident && gState.cam.scale >= 0.7))) {{
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      ctx.setLineDash([]);
+      ctx.font = `${{Math.max(9, Math.min(11, 10 / Math.sqrt(gState.cam.scale)))}}px system-ui, sans-serif`;
+      ctx.fillStyle = e.kind === "missing" ? "#b91c1c" : "#334155";
+      ctx.textAlign = "center";
+      ctx.fillText(e.label, mx, my - 3);
+    }}
+    ctx.restore();
+  }}
+
+  // Draw nodes
+  for (const n of gState.nodes) {{
+    const r = nodeRadius(n);
+    const active = !sel || selNeighbors.has(n.id);
+    const isSel = n.id === sel;
+    const isHov = n.id === gState.hoveredId;
+    const isMatch = matchSet.has(n.id);
+    ctx.save();
+    ctx.globalAlpha = active || isMatch ? 1.0 : 0.18;
+
+    if (isMatch) {{
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 6, 0, Math.PI * 2);
+      ctx.strokeStyle = "#f59e0b";
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+    }}
+    if (isSel || isHov) {{
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, r + 4, 0, Math.PI * 2);
+      ctx.fillStyle = isSel ? "rgba(37, 99, 235, 0.22)" : "rgba(15, 23, 42, 0.12)";
+      ctx.fill();
+    }}
+
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = G_COLORS[n.type] || "#475569";
+    ctx.fill();
+    ctx.lineWidth = isSel ? 2.8 : 1.8;
+    ctx.strokeStyle = "#ffffff";
+    if (n.type === "missing") {{
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = "#fee2e2";
+    }}
+    ctx.stroke();
+
+    if (gState.cam.scale >= 0.42 || active || isMatch || n.degree >= 3) {{
+      ctx.setLineDash([]);
+      ctx.font = `${{isSel || n.isCenter ? "700" : "600"}} ${{Math.max(10, Math.min(12.5, 11 / Math.sqrt(gState.cam.scale)))}}px system-ui, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#0f172a";
+      ctx.fillText(n.label, n.x, n.y + r + 13);
+    }}
+    ctx.restore();
+  }}
+  ctx.restore();
+}}
+
+function renderGraphDetail() {{
+  const pane = document.getElementById("gDetailPane");
+  const title = document.getElementById("gDetailTitle");
+  if (!pane) return;
+  const n = gState.selectedId ? gState.nodeById.get(gState.selectedId) : null;
+  if (!n) {{
+    if (title) title.textContent = "Inspetor do Grafo";
+    pane.innerHTML = '<div class="empty">Clique em qualquer nó do grafo para ver conexões e abrir no Explorador. Duplo clique foca a vizinhança (1-hop).</div>';
+    return;
+  }}
+  if (title) title.textContent = `${{G_LABELS[n.type] || n.type}} · ${{n.label}}`;
+
+  const neighByType = new Map();
+  let connCount = 0;
+  gState.edges.forEach(e => {{
+    if (e.source !== n.id && e.target !== n.id) return;
+    const oid = e.source === n.id ? e.target : e.source;
+    const on = gState.nodeById.get(oid);
+    if (!on) return;
+    connCount++;
+    if (!neighByType.has(on.type)) neighByType.set(on.type, []);
+    neighByType.get(on.type).push({{ node: on, edge: e }});
+  }});
+
+  const navBtn = n.navType === "bom7002"
+    ? `<button type="button" class="crumb-back" data-gjump="bom7002" data-gid="${{esc(n.navId)}}">Abrir na 7002</button>`
+    : (n.navType ? `<button type="button" class="crumb-back" data-gjump="${{esc(n.navType)}}" data-gid="${{esc(n.navId)}}">Abrir no Explorador</button>` : "");
+  const origBtn = (n.rel_path || n.fileUri)
+    ? openBtn(n.rel_path, n.fileUri, resolveAbsPath(n), "Abrir original", "btn-link", 1, getExt(n.rel_path || n.fileUri) === ".pdf")
+    : "";
+
+  let neighHtml = "";
+  neighByType.forEach((items, tp) => {{
+    items.sort((a, b) => (b.edge.weight || 0) - (a.edge.weight || 0) || a.node.label.localeCompare(b.node.label));
+    neighHtml += `<div class="card"><h3>${{esc(G_LABELS[tp] || tp)}} (${{items.length}})</h3><div>${{items.map(it =>
+      `<button type="button" class="chip" data-gsel="${{esc(it.node.id)}}"><span class="g-swatch" style="background:${{G_COLORS[tp] || '#64748b'}}"></span><strong>${{esc(it.node.label)}}</strong>${{it.edge.label ? ` <span class="muted">${{esc(it.edge.label)}}</span>` : ""}}</button>`
+    ).join("")}}</div></div>`;
+  }});
+
+  pane.innerHTML = `
+    <div class="card">
+      <h2><span class="g-swatch" style="width:12px;height:12px;background:${{G_COLORS[n.type] || '#64748b'}}"></span><span>${{esc(n.label)}}</span></h2>
+      <div class="muted">${{esc(G_LABELS[n.type] || n.type)}} · ${{connCount}} conexão(ões) visível(is)</div>
+      ${{n.subtitle ? `<div style="margin-top:6px;font-size:12.5px">${{esc(n.subtitle)}}</div>` : ""}}
+      <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <button type="button" class="btn-link" data-gego="${{esc(n.id)}}">Focar vizinhança (1-hop)</button>
+        ${{navBtn}}
+        ${{origBtn}}
+      </div>
+    </div>
+    ${{neighHtml || '<div class="empty">Sem conexões visíveis com os filtros atuais.</div>'}}`;
+}}
+
+function focusEgoNode(nodeId) {{
+  gState.egoCenterId = nodeId;
+  gState.selectedId = nodeId;
+  gState.lens = "ego";
+  document.querySelectorAll(".q-pill[data-glens]").forEach(b => b.classList.toggle("active", b.dataset.glens === "ego"));
+  rebuildGraph();
+}}
+
+function ensureGraphInit() {{
+  if (gState.inited) return;
+  gState.inited = true;
+  resizeGraphCanvas();
+  rebuildGraph();
+
+  const cv = document.getElementById("graphCanvas");
+  if (!cv) return;
+
+  cv.addEventListener("wheel", (e) => {{
+    e.preventDefault();
+    const rect = cv.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.15 : 0.87;
+    const next = Math.max(0.18, Math.min(4.0, gState.cam.scale * factor));
+    gState.cam.x = sx - ((sx - gState.cam.x) / gState.cam.scale) * next;
+    gState.cam.y = sy - ((sy - gState.cam.y) / gState.cam.scale) * next;
+    gState.cam.scale = next;
+    drawGraph();
+  }}, {{ passive: false }});
+
+  cv.addEventListener("mousedown", (e) => {{
+    const rect = cv.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    gState.lastPtr = {{ x: sx, y: sy }};
+    gState.dragMoved = false;
+    const hit = hitTestGraph(sx, sy);
+    if (hit) {{
+      gState.dragNode = hit;
+      cv.classList.add("dragging");
+    }} else {{
+      gState.panning = true;
+      cv.classList.add("dragging");
+    }}
+  }});
+
+  window.addEventListener("mousemove", (e) => {{
+    if (!document.getElementById("graphView").classList.contains("active")) return;
+    const rect = cv.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    if (gState.dragNode) {{
+      const dx = (sx - gState.lastPtr.x) / gState.cam.scale;
+      const dy = (sy - gState.lastPtr.y) / gState.cam.scale;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) gState.dragMoved = true;
+      gState.dragNode.x += dx;
+      gState.dragNode.y += dy;
+      gState.lastPtr = {{ x: sx, y: sy }};
+      drawGraph();
+      return;
+    }}
+    if (gState.panning) {{
+      const dx = sx - gState.lastPtr.x;
+      const dy = sy - gState.lastPtr.y;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) gState.dragMoved = true;
+      gState.cam.x += dx;
+      gState.cam.y += dy;
+      gState.lastPtr = {{ x: sx, y: sy }};
+      drawGraph();
+      return;
+    }}
+    const hit = hitTestGraph(sx, sy);
+    const nextHov = hit ? hit.id : null;
+    if (nextHov !== gState.hoveredId) {{
+      gState.hoveredId = nextHov;
+      cv.classList.toggle("pointer", Boolean(hit));
+      drawGraph();
+    }}
+  }});
+
+  window.addEventListener("mouseup", () => {{
+    if (gState.dragNode && !gState.dragMoved) {{
+      gState.selectedId = gState.dragNode.id;
+      drawGraph();
+      renderGraphDetail();
+    }} else if (gState.panning && !gState.dragMoved) {{
+      gState.selectedId = null;
+      drawGraph();
+      renderGraphDetail();
+    }}
+    gState.dragNode = null;
+    gState.panning = false;
+    cv.classList.remove("dragging");
+  }});
+
+  cv.addEventListener("dblclick", (e) => {{
+    const rect = cv.getBoundingClientRect();
+    const hit = hitTestGraph(e.clientX - rect.left, e.clientY - rect.top);
+    if (hit) focusEgoNode(hit.id);
+  }});
+
+  document.querySelectorAll(".q-pill[data-glens]").forEach(b => {{
+    b.addEventListener("click", () => {{
+      const lens = b.dataset.glens || "docs";
+      if (lens === "ego" && !gState.egoCenterId) {{
+        gState.egoCenterId = gState.selectedId || (gState.nodes[0] && gState.nodes[0].id) || null;
+      }}
+      gState.lens = lens;
+      document.querySelectorAll(".q-pill[data-glens]").forEach(x => x.classList.toggle("active", x === b));
+      rebuildGraph();
+    }});
+  }});
+
+  document.getElementById("gOnlyMissingBtn").addEventListener("click", (e) => {{
+    gState.onlyMissing = !gState.onlyMissing;
+    e.currentTarget.classList.toggle("active", gState.onlyMissing);
+    if (gState.lens !== "docs") {{
+      gState.lens = "docs";
+      document.querySelectorAll(".q-pill[data-glens]").forEach(x => x.classList.toggle("active", x.dataset.glens === "docs"));
+    }}
+    rebuildGraph();
+  }});
+
+  document.querySelectorAll(".g-leg-btn[data-gtype]").forEach(b => {{
+    b.addEventListener("click", () => {{
+      const tp = b.dataset.gtype;
+      if (gState.hiddenTypes.has(tp)) gState.hiddenTypes.delete(tp);
+      else gState.hiddenTypes.add(tp);
+      b.classList.toggle("off", gState.hiddenTypes.has(tp));
+      rebuildGraph();
+    }});
+  }});
+
+  const gSearchEl = document.getElementById("gSearch");
+  gSearchEl.addEventListener("input", () => {{
+    gState.searchQuery = gSearchEl.value || "";
+    const q = gState.searchQuery.trim();
+    if (q) {{
+      const hits = gState.nodes.filter(n => matchesQuery(`${{n.label}} ${{n.subtitle || ""}}`, q));
+      if (hits.length === 1) {{
+        const stage = document.getElementById("gStage");
+        gState.selectedId = hits[0].id;
+        gState.cam.x = (stage.clientWidth / 2) - hits[0].x * gState.cam.scale;
+        gState.cam.y = (stage.clientHeight / 2) - hits[0].y * gState.cam.scale;
+        renderGraphDetail();
+      }}
+    }}
+    drawGraph();
+  }});
+  gSearchEl.addEventListener("keydown", (e) => {{
+    if (e.key !== "Enter") return;
+    const q = (gSearchEl.value || "").trim();
+    if (!q) return;
+    const hitNode = gState.nodes.find(n => matchesQuery(`${{n.label}} ${{n.subtitle || ""}}`, q));
+    if (hitNode) {{ focusEgoNode(hitNode.id); return; }}
+    const hitTag = trace.find(t => matchesQuery(`${{t.tag}} ${{t.meaning || ""}}`, q));
+    if (hitTag) {{ focusEgoNode("tag:" + hitTag.tag); return; }}
+    const hitBom = quantifiedBom.find(b => matchesQuery(`${{b.codigo}} ${{b.descricao || ""}}`, q));
+    if (hitBom) {{ focusEgoNode("bom:" + hitBom.codigo); return; }}
+  }});
+
+  document.getElementById("gZoomIn").addEventListener("click", () => {{
+    const st = document.getElementById("gStage");
+    const cx = st.clientWidth / 2, cy = st.clientHeight / 2;
+    const next = Math.min(4.0, gState.cam.scale * 1.25);
+    gState.cam.x = cx - ((cx - gState.cam.x) / gState.cam.scale) * next;
+    gState.cam.y = cy - ((cy - gState.cam.y) / gState.cam.scale) * next;
+    gState.cam.scale = next;
+    drawGraph();
+  }});
+  document.getElementById("gZoomOut").addEventListener("click", () => {{
+    const st = document.getElementById("gStage");
+    const cx = st.clientWidth / 2, cy = st.clientHeight / 2;
+    const next = Math.max(0.18, gState.cam.scale * 0.8);
+    gState.cam.x = cx - ((cx - gState.cam.x) / gState.cam.scale) * next;
+    gState.cam.y = cy - ((cy - gState.cam.y) / gState.cam.scale) * next;
+    gState.cam.scale = next;
+    drawGraph();
+  }});
+  document.getElementById("gZoomFit").addEventListener("click", () => {{ fitGraphView(); drawGraph(); }});
+
+  document.getElementById("gDetailPane").addEventListener("click", (e) => {{
+    const egoBtn = e.target.closest("[data-gego]");
+    if (egoBtn) {{ focusEgoNode(egoBtn.dataset.gego); return; }}
+    const selBtn = e.target.closest("[data-gsel]");
+    if (selBtn) {{
+      gState.selectedId = selBtn.dataset.gsel;
+      const nd = gState.nodeById.get(gState.selectedId);
+      if (nd) {{
+        const st = document.getElementById("gStage");
+        gState.cam.x = st.clientWidth / 2 - nd.x * gState.cam.scale;
+        gState.cam.y = st.clientHeight / 2 - nd.y * gState.cam.scale;
+      }}
+      drawGraph();
+      renderGraphDetail();
+      return;
+    }}
+    const jmp = e.target.closest("[data-gjump]");
+    if (jmp) {{
+      const tp = jmp.dataset.gjump;
+      const gid = jmp.dataset.gid;
+      if (tp === "bom7002") {{
+        qSelectedCode = gid;
+        const bBtn = document.querySelector('.mode-btn[data-mode="bom7002"]');
+        if (bBtn) bBtn.click();
+        renderQuantTable();
+        renderQuantDetail(gid);
+      }} else {{
+        const eBtn = document.querySelector('.mode-btn[data-mode="explorer"]');
+        if (eBtn) eBtn.click();
+        selectNode(tp, gid);
+      }}
+    }}
+  }});
+
+  window.addEventListener("resize", () => {{
+    if (document.getElementById("graphView").classList.contains("active")) {{
+      resizeGraphCanvas();
+      drawGraph();
+    }}
+  }});
+}}
 
 // ---- Global Local File Opener Interceptor ----
 const fileUrlToLocalPath = (href) => {{
@@ -3042,7 +3937,7 @@ document.addEventListener("click", (e) => {{
 }});
 
 // ---- Draggable Pane Splitters ----
-let expLeftW = 300, expRightW = 340, bomRightW = 420;
+let expLeftW = 300, expRightW = 340, bomRightW = 420, graphRightW = 380;
 function bindSplitter(splitterId, onDrag) {{
   const el = document.getElementById(splitterId);
   if (!el) return;
@@ -3070,6 +3965,11 @@ bindSplitter("expSplitRight", (cx, vw) => {{
 bindSplitter("bomSplitter", (cx, vw) => {{
   bomRightW = Math.round(Math.max(280, Math.min(vw * 0.75, vw - cx)));
   document.getElementById("bom7002View").style.gridTemplateColumns = `1fr 6px ${{bomRightW}}px`;
+}});
+bindSplitter("graphSplitter", (cx, vw) => {{
+  graphRightW = Math.round(Math.max(260, Math.min(vw * 0.65, vw - cx)));
+  document.getElementById("graphView").style.gridTemplateColumns = `1fr 6px ${{graphRightW}}px`;
+  if (gState.inited) {{ resizeGraphCanvas(); drawGraph(); }}
 }});
 
 renderTree();
