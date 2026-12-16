@@ -595,6 +595,17 @@ def build_report_model(
             inst_tags_upper.add(tr["tag"].upper())
             for al in tr.get("aliases") or []:
                 inst_tags_upper.add(al.upper())
+        inst_compact_upper: Set[str] = {t.replace("-", "") for t in inst_tags_upper}
+
+        # Secondary hyphen-stripped index for unambiguous variants (e.g. PET-3 <-> PET3)
+        compact_to_canon: Dict[str, Optional[str]] = {}
+        for k in cable_catalog.keys():
+            ck = k.replace("-", "")
+            if len(ck) >= 4:
+                if ck not in compact_to_canon:
+                    compact_to_canon[ck] = k
+                elif compact_to_canon[ck] != k:
+                    compact_to_canon[ck] = None
 
         area_sha_map: Dict[str, List[Tuple[str, str]]] = {}
         area_rps = [a["rel_path"] for a in areas_summary if a.get("rel_path", "").lower().endswith(".pdf")]
@@ -622,9 +633,21 @@ def build_report_model(
                 tokens = set(strict_ctok_re.findall(txt))
                 if len(txt) >= 3:
                     tokens.add(txt)
-                matched = [tok for tok in tokens if tok in cable_catalog and tok not in inst_tags_upper]
-                if not matched:
+                matched_set: Set[str] = set()
+                for tok in tokens:
+                    if tok in inst_tags_upper:
+                        continue
+                    if tok in cable_catalog:
+                        matched_set.add(tok)
+                        continue
+                    ck = tok.replace("-", "")
+                    if len(ck) >= 4 and ck not in inst_compact_upper:
+                        canon = compact_to_canon.get(ck)
+                        if canon and canon not in inst_tags_upper:
+                            matched_set.add(canon)
+                if not matched_set:
                     continue
+                matched = sorted(matched_set)
                 pg = int(cr["page"])
                 for rp, dc in area_sha_map.get(cr["sha256"], []):
                     abs_pdf = strip_long_path(os.path.abspath(os.path.join(proj_dir, rp)))

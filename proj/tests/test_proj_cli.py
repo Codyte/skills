@@ -1489,12 +1489,13 @@ class TestProfilesAndReport(unittest.TestCase):
                     "UP-3": [
                         ["CIRC.", "ISOLAMENTO", "ORIGEM", "FUNÇÃO", "COD. ENGENHARIA"],
                         ["UP3-25", "EPR/PVC", "PNL UP-3", "BLOC AREA RECEPTACLES", "CMEPR34"],
-                        ["CCP3-13", "EPR/PVC", "PNL CCP-3", "REMOTE I/O POWER", "CMEPR24"],
+                        ["CCP1LO-10 CCP2LO-8", "EPR/PVC", "PNL CCP-1", "LIGHTING", "CMEPR24"],
+                        ["PET3", "EPR/PVC", "PNL PET", "POWER", "CMEPR36"],
                     ]
                 },
             )
             pdf_path = proj_dir / "04. ELETRICA" / "&CR-E-ZC 7008_Rev.0.pdf"
-            _make_pdf(pdf_path, ["Planta Eletrica"], annots_page1=["UP3-25", "CCP3-13"])
+            _make_pdf(pdf_path, ["Planta Eletrica"], annots_page1=["UP3-25", "CCP2LO-8", "PET-3"])
 
             db_path = proj_dir / ".proj-index.sqlite"
             index_project(str(proj_dir), str(db_path), workers=1)
@@ -1517,8 +1518,11 @@ class TestProfilesAndReport(unittest.TestCase):
             model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
             ct_by_tag = {c["tag"]: c for c in model.get("cableTraces", [])}
             self.assertIn("UP3-25", ct_by_tag)
+            self.assertIn("CCP2LO-8", ct_by_tag)
+            self.assertIn("PET3", ct_by_tag)
             self.assertIn("CMEPR34", ct_by_tag["UP3-25"]["cableCodes"])
             self.assertGreaterEqual(len(ct_by_tag["UP3-25"]["evidences"]), 1)
+            self.assertGreaterEqual(len(ct_by_tag["PET3"]["evidences"]), 1)
 
             area = next(a for a in model["areasSummary"] if a["doc_code"] == "&CR-E-ZC 7008")
             spots = area["interactivePages"][0]["hotspots"]

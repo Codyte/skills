@@ -836,7 +836,7 @@ def aggregate_quantities(
 
 
 _CABLE_TAG_SKIP = {
-    "SPARE", "RESERVA", "FUTURO", "TBD", "N/A", "NA", "NONE", "TOTAL", "SUBTOTAL",
+    "SPARE", "RESERVA", "FUTURO", "TBD", "N/A", "NA", "NONE", "TOTAL", "SUBTOTAL", "ITEM", "POWER",
 }
 
 
@@ -961,39 +961,43 @@ def extract_cable_tag_catalog(
                 detail_str = re.sub(r"\s+", " ", " -> ".join(detail_parts))[:120]
 
                 def _record(tag_raw: str, code_val: Optional[str], comp_raw: str) -> None:
-                    tag = _is_valid_cable_tag(tag_raw)
-                    if not tag:
+                    raw_parts = [p for p in re.split(r"[\s;,]+", tag_raw or "") if p]
+                    if not raw_parts:
                         return
                     qty_val = _parse_number(comp_raw) if comp_raw else None
-                    entry = catalog.setdefault(
-                        tag,
-                        {
-                            "tag": tag,
-                            "totalMeters": 0.0,
-                            "cableCodes": set(),
-                            "cableLists": [],
-                        },
-                    )
-                    if code_val:
-                        entry["cableCodes"].add(code_val)
-                    mk = (doc_key, tag)
-                    if qty_val is not None and mk not in seen_meters:
-                        seen_meters.add(mk)
-                        entry["totalMeters"] += qty_val
                     loc = f"{sname}!R{rnum}"
-                    if not any(x["doc_code"] == dc and x["location"] == loc for x in entry["cableLists"]):
-                        entry["cableLists"].append(
+                    for part in raw_parts:
+                        tag = _is_valid_cable_tag(part)
+                        if not tag:
+                            continue
+                        entry = catalog.setdefault(
+                            tag,
                             {
-                                "doc_code": dc,
-                                "rel_path": rp,
-                                "location": loc,
-                                "cableCode": code_val or "",
-                                "qty": round(qty_val, 3) if qty_val is not None else 0.0,
-                                "unit": "m" if qty_val is not None else "",
-                                "detail": detail_str,
-                                "fileUri": furi,
-                            }
+                                "tag": tag,
+                                "totalMeters": 0.0,
+                                "cableCodes": set(),
+                                "cableLists": [],
+                            },
                         )
+                        if code_val:
+                            entry["cableCodes"].add(code_val)
+                        mk = (doc_key, tag)
+                        if qty_val is not None and mk not in seen_meters:
+                            seen_meters.add(mk)
+                            entry["totalMeters"] += qty_val
+                        if not any(x["doc_code"] == dc and x["location"] == loc for x in entry["cableLists"]):
+                            entry["cableLists"].append(
+                                {
+                                    "doc_code": dc,
+                                    "rel_path": rp,
+                                    "location": loc,
+                                    "cableCode": code_val or "",
+                                    "qty": round(qty_val, 3) if qty_val is not None else 0.0,
+                                    "unit": "m" if qty_val is not None else "",
+                                    "detail": detail_str,
+                                    "fileUri": furi,
+                                }
+                            )
 
                 if "tag_cabo" in cols:
                     code_s, last_single = (
