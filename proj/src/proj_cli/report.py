@@ -1619,16 +1619,16 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .p2d-stage img {{ display: block; max-width: none; pointer-events: none; user-select: none; image-rendering: auto; }}
   .p2d-hotspots {{ position: absolute; inset: 0; pointer-events: none; }}
   .p2d-hotspots.hide-boxes .p2d-spot:not(.selected):not(.match) {{ opacity: 0; border-color: transparent; background: transparent; }}
-  .p2d-spot {{ position: absolute; pointer-events: auto; box-sizing: border-box; border: 2px solid #16a34a; background: rgba(22, 163, 74, 0.14); border-radius: 3px; cursor: pointer; min-width: 18px; min-height: 16px; transform: translate(-50%, -50%); transition: box-shadow 0.12s, background 0.12s; }}
-  .p2d-spot:hover {{ z-index: 6; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.45); }}
-  .p2d-spot.st-OK {{ border-color: #16a34a; background: rgba(22, 163, 74, 0.14); }}
-  .p2d-spot.st-LAYOUT_ONLY {{ border-color: #ea580c; background: rgba(234, 88, 12, 0.18); }}
-  .p2d-spot.st-LIST_ONLY {{ border-color: #2563eb; background: rgba(37, 99, 235, 0.14); }}
-  .p2d-spot.st-SINGLE_DOC {{ border-color: #64748b; background: rgba(100, 116, 139, 0.14); }}
-  .p2d-spot.st-CABLE, .p2d-spot.spot-CABLE {{ border-color: #7c3aed; background: rgba(124, 58, 237, 0.14); }}
+  .p2d-spot {{ position: absolute; pointer-events: auto; box-sizing: border-box; padding: 0; border: 1px solid #16a34a; background: rgba(22, 163, 74, 0.12); border-radius: 2px; cursor: pointer; min-width: 6px; min-height: 4px; transition: box-shadow 0.12s, background 0.12s; }}
+  .p2d-spot:hover {{ z-index: 15; border-width: 1.5px; background: rgba(37, 99, 235, 0.22); box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.45); }}
+  .p2d-spot.st-OK {{ border-color: #16a34a; background: rgba(22, 163, 74, 0.12); }}
+  .p2d-spot.st-LAYOUT_ONLY {{ border-color: #ea580c; background: rgba(234, 88, 12, 0.16); }}
+  .p2d-spot.st-LIST_ONLY {{ border-color: #2563eb; background: rgba(37, 99, 235, 0.12); }}
+  .p2d-spot.st-SINGLE_DOC {{ border-color: #64748b; background: rgba(100, 116, 139, 0.12); }}
+  .p2d-spot.st-CABLE, .p2d-spot.spot-CABLE {{ min-width: 0; min-height: 0; border-color: #7c3aed; background: rgba(124, 58, 237, 0.12); }}
   .b-CABLE, .dot-CABLE {{ background: #7c3aed; }}
-  .p2d-spot.match {{ z-index: 8; border-color: #f59e0b; background: rgba(245, 158, 11, 0.28); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.55); }}
-  .p2d-spot.selected {{ z-index: 10; border: 3px solid #dc2626; background: rgba(254, 240, 138, 0.34); box-shadow: 0 0 0 5px rgba(220, 38, 38, 0.45); animation: p2dSelPulse 2.2s ease-in-out infinite; }}
+  .p2d-spot.match {{ z-index: 18; border-color: #f59e0b; background: rgba(245, 158, 11, 0.28); box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.55); }}
+  .p2d-spot.selected {{ z-index: 25; border: 2px solid #dc2626; background: rgba(254, 240, 138, 0.34); box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.45); animation: p2dSelPulse 2.2s ease-in-out infinite; }}
   .p2d-label {{ position: absolute; left: 50%; bottom: calc(100% + 4px); transform: translateX(-50%); background: #0f172a; color: #fff; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 6px rgba(0,0,0,.35); }}
   @keyframes p2dSelPulse {{
     0%, 100% {{ box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.55); }}
@@ -4419,15 +4419,20 @@ function renderPlanHotspots() {{
     if (p2dState.filter === "orphan" && (isCable || h.status === "OK")) return;
     visible++;
     const [nx0, ny0, nx1, ny1] = h.normBbox;
-    const cx = ((nx0 + nx1) / 2) * 100;
-    const cy = ((ny0 + ny1) / 2) * 100;
-    const nw = Math.max(1.0, (nx1 - nx0) * 100 + 0.5);
-    const nh = Math.max(1.0, (ny1 - ny0) * 100 + 0.5);
+    let xPct = nx0 * 100;
+    let wPct = Math.max(0, (nx1 - nx0) * 100);
+    if (wPct < 0.2) {{
+      const padX = (0.2 - wPct) / 2;
+      xPct = Math.max(0, xPct - padX);
+      wPct = 0.2;
+    }}
+    const yPct = ny0 * 100;
+    const hPct = Math.max(0, (ny1 - ny0) * 100);
     const isSel = (p2dState.selectedTag === h.tag) && (p2dState.selectedSpotIdx === idx || p2dState.selectedSpotIdx < 0);
     const isMatch = q && matchesQuery(`${{h.tag}} ${{h.meaning || ""}}`, q);
     const cls = `p2d-spot st-${{esc(h.status || "OK")}}${{isCable ? " spot-CABLE" : ""}}${{isSel ? " selected" : ""}}${{isMatch ? " match" : ""}}`;
     const lbl = isSel ? `<span class="p2d-label">${{esc(h.tag)}}</span>` : "";
-    html += `<div class="${{cls}}" data-p2d-idx="${{idx}}" data-p2d-tag="${{esc(h.tag)}}" data-p2d-kind="${{isCable ? "cable" : "inst"}}" title="${{esc(h.tag + (h.meaning ? ' · ' + h.meaning : ''))}}" style="left:${{cx}}%;top:${{cy}}%;width:${{nw}}%;height:${{nh}}%">${{lbl}}</div>`;
+    html += `<div class="${{cls}}" data-p2d-idx="${{idx}}" data-p2d-tag="${{esc(h.tag)}}" data-p2d-kind="${{isCable ? "cable" : "inst"}}" title="${{esc(h.tag + (h.meaning ? ' · ' + h.meaning : ''))}}" style="left:${{xPct}}%;top:${{yPct}}%;width:${{wPct}}%;height:${{hPct}}%">${{lbl}}</div>`;
   }});
   box.innerHTML = html;
   if (stEl) stEl.textContent = `${{visible}} / ${{spots.length}} TAGs clicáveis nesta folha`;
