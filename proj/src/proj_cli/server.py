@@ -132,6 +132,46 @@ def create_report_server(
 
                 with open(long_path(fs_path), "rb") as f:
                     data = f.read()
+
+                if ext == ".pdf" and parsed.query:
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    hl_page_vals = qs.get("highlight_page")
+                    bbox_vals = qs.get("bbox")
+                    if hl_page_vals and bbox_vals:
+                        try:
+                            import pymupdf
+
+                            pno = int(hl_page_vals[0]) - 1
+                            coords = [float(x) for x in bbox_vals[0].split(",")]
+                            if len(coords) == 4 and pno >= 0:
+                                doc = pymupdf.open(long_path(fs_path))
+                                try:
+                                    if pno < len(doc):
+                                        page = doc[pno]
+                                        rect = pymupdf.Rect(*coords)
+                                        if page.rotation != 0:
+                                            rect = rect * page.rotation_matrix
+                                        r = pymupdf.Rect(
+                                            max(page.rect.x0, rect.x0 - 4.0),
+                                            max(page.rect.y0, rect.y0 - 4.0),
+                                            min(page.rect.x1, rect.x1 + 4.0),
+                                            min(page.rect.y1, rect.y1 + 4.0),
+                                        )
+                                        if not r.is_empty and r.width > 0 and r.height > 0:
+                                            page.draw_rect(
+                                                r,
+                                                color=(0.86, 0.15, 0.15),
+                                                fill=(1.0, 0.94, 0.2),
+                                                fill_opacity=0.28,
+                                                width=2.2,
+                                                overlay=True,
+                                            )
+                                        data = doc.tobytes(deflate=True)
+                                finally:
+                                    doc.close()
+                        except Exception:
+                            pass
+
                 base_name = os.path.basename(fs_path)
                 ascii_name = base_name.replace('"', "_").encode("latin-1", "replace").decode("latin-1")
                 utf8_name = urllib.parse.quote(base_name)

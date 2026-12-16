@@ -1301,6 +1301,87 @@ class TestProfilesAndReport(unittest.TestCase):
             bboxes = sorted(c["bbox"] for c in annots)
             self.assertEqual(bboxes, ["404.0,575.0,462.0,590.0", "900.0,575.0,960.0,590.0"])
 
+    def test_full_page_sheet_viewer_pulse_and_inmemory_pdf_highlight(self) -> None:
+        """_render_evidence_crops emits crops/pages/*.png + normBbox; server highlights PDF in-memory."""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "hl_proj"
+            pdf_rel = "02 - Inst/&CR-J-ZA 9240.001_Rev.0.pdf"
+            pdf_path = proj_dir / pdf_rel
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            doc = pymupdf.open()
+            page = doc.new_page(width=1684, height=2384)
+            page.set_rotation(270)
+            page.add_freetext_annot(pymupdf.Rect(538.0, 1256.0, 580.0, 1278.0), "(ET-8305)", fontsize=10)
+            doc.save(str(pdf_path))
+            doc.close()
+
+            orig_sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+            orig_bytes = pdf_path.read_bytes()
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+
+            rep_dir = proj_dir / ".proj-reports" / "hl_out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope="02 - Inst",
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            et_row = next(r for r in model["traceMatrix"] if r["tag"] == "ET-8305")
+            ev = next(e for e in et_row["evidences"] if e.get("cropRelPath"))
+            self.assertTrue(ev.get("pageRelPath", "").startswith("crops/pages/"))
+            self.assertTrue((rep_dir / ev["pageRelPath"]).is_file())
+            nb = ev.get("normBbox")
+            self.assertIsInstance(nb, list)
+            self.assertEqual(len(nb), 4)
+            self.assertTrue(all(0.0 <= v <= 1.0 for v in nb))
+            self.assertLess(nb[0], nb[2])
+            self.assertLess(nb[1], nb[3])
+            self.assertTrue(ev.get("bbox"))
+
+            html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
+            for needle in ("lbPulseBox", "lbModeSheet", "lbPulseRing", "Na folha", "highlight_page"):
+                self.assertIn(needle, html_text)
+
+            # Verify dynamic in-memory PDF highlight in server.py without touching disk file
+            srv = create_report_server(str(rep_dir), "report.html", str(proj_dir), port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                enc_rel = urllib.parse.quote(pdf_rel, safe="/")
+                enc_bbox = urllib.parse.quote(ev["bbox"], safe="")
+                url = f"http://127.0.0.1:{port}/project-file/{enc_rel}?highlight_page=1&bbox={enc_bbox}"
+                with urllib.request.urlopen(url) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "application/pdf")
+                    self.assertIn("inline", resp.headers.get("Content-Disposition", ""))
+                    hl_bytes = resp.read()
+                self.assertTrue(hl_bytes.startswith(b"%PDF-"))
+                self.assertNotEqual(hl_bytes, orig_bytes)
+                # Verify highlighted PDF is valid and disk PDF was never modified
+                hl_doc = pymupdf.open(stream=hl_bytes, filetype="pdf")
+                self.assertEqual(len(hl_doc), 1)
+                hl_doc.close()
+                self.assertEqual(hashlib.sha256(pdf_path.read_bytes()).hexdigest(), orig_sha)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

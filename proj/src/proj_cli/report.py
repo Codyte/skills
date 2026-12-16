@@ -759,15 +759,17 @@ def _render_evidence_crops(
     scope = model["meta"].get("scope")
     latest_only = bool(model["meta"].get("latestOnly", True))
 
-    # Clean stale PNGs in crops/ so old runs never leave mismatched thumbnails behind
+    # Clean stale PNGs in crops/ and crops/pages/ so old runs never leave mismatched thumbnails behind
     crops_dir = os.path.join(out_dir, "crops")
-    if os.path.isdir(long_path(crops_dir)):
-        for fn in os.listdir(long_path(crops_dir)):
-            if fn.lower().endswith(".png"):
-                try:
-                    os.remove(long_path(os.path.join(crops_dir, fn)))
-                except OSError:
-                    pass
+    pages_dir = os.path.join(crops_dir, "pages")
+    for clean_d in (crops_dir, pages_dir):
+        if os.path.isdir(long_path(clean_d)):
+            for fn in os.listdir(long_path(clean_d)):
+                if fn.lower().endswith(".png"):
+                    try:
+                        os.remove(long_path(os.path.join(clean_d, fn)))
+                    except OSError:
+                        pass
 
     unique_jobs: Dict[Tuple[str, int, str], Tuple[int, str]] = {}
     jobs_by_pdf: Dict[str, List[List[Any]]] = {}
@@ -934,8 +936,12 @@ def _render_evidence_crops(
         return []
 
     crops_dir = os.path.join(out_dir, "crops")
+    pages_dir = os.path.join(crops_dir, "pages")
     os.makedirs(long_path(crops_dir), exist_ok=True)
     rendered_rel_paths: Set[str] = set()
+    rendered_pages: Dict[Tuple[str, int], str] = {}
+    crop_extra: Dict[str, Dict[str, Any]] = {}
+    page_counter = 0
     written_files: List[str] = []
 
     for abs_pdf, pdf_jobs in jobs_by_pdf.items():
@@ -972,10 +978,45 @@ def _render_evidence_crops(
                 pix.save(long_path(out_png))
                 rendered_rel_paths.add(rel_crop)
                 written_files.append(strip_long_path(os.path.abspath(out_png)))
+
+                # Render full-page overview PNG once per unique (abs_pdf, page_num)
+                page_key = (abs_pdf, page_num)
+                if page_key not in rendered_pages:
+                    page_counter += 1
+                    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(abs_pdf).stem)[:28]
+                    rel_page = f"crops/pages/{page_counter}_{stem}_p{page_num}.png"
+                    os.makedirs(long_path(pages_dir), exist_ok=True)
+                    max_dim = max(page.rect.width, page.rect.height)
+                    scale = min(2.0, max(0.5, 1800.0 / max_dim)) if max_dim > 0 else 1.0
+                    p_pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=True, alpha=False)
+                    if p_pix.n == 3 and p_pix.width > 0 and p_pix.height > 0:
+                        p_pix = pymupdf.Pixmap(
+                            pymupdf.csRGB,
+                            p_pix.width,
+                            p_pix.height,
+                            p_pix.samples.translate(_CAD_CONTRAST_LUT),
+                            False,
+                        )
+                    out_page_png = os.path.join(out_dir, rel_page)
+                    p_pix.save(long_path(out_page_png))
+                    rendered_pages[page_key] = rel_page
+                    written_files.append(strip_long_path(os.path.abspath(out_page_png)))
+
+                pw = page.rect.width or 1.0
+                ph = page.rect.height or 1.0
+                nx0 = max(0.0, min(1.0, (rect.x0 - page.rect.x0) / pw))
+                ny0 = max(0.0, min(1.0, (rect.y0 - page.rect.y0) / ph))
+                nx1 = max(0.0, min(1.0, (rect.x1 - page.rect.x0) / pw))
+                ny1 = max(0.0, min(1.0, (rect.y1 - page.rect.y0) / ph))
+                crop_extra[rel_crop] = {
+                    "pageRelPath": rendered_pages[page_key],
+                    "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
+                    "bbox": bbox_str,
+                }
         finally:
             doc.close()
 
-    # Attach cropRelPath to all matching evidences in traceMatrix and crops on quantifiedBom
+    # Attach cropRelPath + pageRelPath + normBbox to all matching evidences in traceMatrix and crops on quantifiedBom
     for row in model.get("traceMatrix", []):
         for ev in row.get("evidences", []):
             rp = ev.get("rel_path", "")
@@ -987,9 +1028,20 @@ def _render_evidence_crops(
             job = unique_jobs.get((abs_pdf, int(page), bbox))
             if job and job[1] in rendered_rel_paths:
                 ev["cropRelPath"] = job[1]
+                extra = crop_extra.get(job[1])
+                if extra:
+                    ev["pageRelPath"] = extra["pageRelPath"]
+                    ev["normBbox"] = extra["normBbox"]
+                    ev["bbox"] = extra["bbox"]
 
     for row, _k, crop_meta in bom_pending_links:
-        if crop_meta["cropRelPath"] in rendered_rel_paths:
+        rc = crop_meta["cropRelPath"]
+        if rc in rendered_rel_paths:
+            extra = crop_extra.get(rc)
+            if extra:
+                crop_meta["pageRelPath"] = extra["pageRelPath"]
+                crop_meta["normBbox"] = extra["normBbox"]
+                crop_meta["bbox"] = extra["bbox"]
             row.setdefault("crops", []).append(crop_meta)
 
     return written_files
@@ -1340,6 +1392,9 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .ev-snip {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #fff; border: 1px solid var(--soft); padding: 7px 9px; border-radius: 5px; word-break: break-word; }}
   .btn-link {{ display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 5px; background: var(--accent); color: #fff; text-decoration: none; font-size: 11px; font-weight: 600; }}
   .btn-link:hover {{ background: #1e40af; }}
+  .btn-sheet {{ display: inline-flex; align-items: center; gap: 3px; padding: 4px 8px; border-radius: 5px; border: 1px solid #dc2626; background: #fef2f2; color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }}
+  .btn-sheet:hover {{ background: #fee2e2; }}
+  .thumb-actions {{ display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }}
   .chip {{ display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 3px 9px; font-size: 12px; cursor: pointer; margin: 2px; }}
   .chip:hover {{ border-color: var(--accent); background: var(--accent-soft); }}
   code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }}
@@ -1396,13 +1451,34 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .b-QUANTIFICADO_SEM_MEMORIAL {{ background: var(--high); }}
   .b-USO_SEM_QTD {{ background: var(--info); }}
   .b-SEM_OCORRENCIA {{ background: #64748b; }}
-  .lightbox {{ position: fixed; inset: 0; background: rgba(15,23,42,.88); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 24px; }}
+  .lightbox {{ position: fixed; inset: 0; background: rgba(15,23,42,.88); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 18px; }}
   .lightbox.open {{ display: flex; }}
-  .lb-inner {{ max-width: 94vw; max-height: 92vh; background: #fff; border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }}
-  .lb-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; background: #0f172a; color: #f8fafc; font-size: 13px; }}
-  .lb-actions {{ display: flex; align-items: center; gap: 8px; flex-shrink: 0; }}
+  .lb-inner {{ max-width: 96vw; max-height: 94vh; width: 92vw; background: #fff; border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }}
+  .lb-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; background: #0f172a; color: #f8fafc; font-size: 13px; flex-wrap: wrap; }}
+  .lb-actions {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }}
+  .lb-btn {{ border: 1px solid #475569; background: #1e293b; color: #e2e8f0; padding: 4px 9px; border-radius: 5px; cursor: pointer; font-size: 11.5px; font-weight: 600; }}
+  .lb-btn:hover {{ background: #334155; }}
+  .lb-btn.active {{ background: #2563eb; border-color: #60a5fa; color: #fff; }}
+  .lb-btn-pulse {{ border-color: #ef4444; background: #991b1b; color: #fff; }}
+  .lb-btn-pulse:hover {{ background: #b91c1c; }}
   .lb-close {{ border: none; background: #334155; color: #fff; padding: 4px 10px; border-radius: 5px; cursor: pointer; font-weight: 600; }}
-  .lb-inner img {{ max-width: 92vw; max-height: 82vh; object-fit: contain; display: block; background: #fff; }}
+  .lb-viewport {{ flex: 1; overflow: auto; background: #1e293b; display: flex; align-items: center; justify-content: center; padding: 12px; min-height: 55vh; max-height: 84vh; }}
+  .lb-viewport.sheet-mode {{ display: block; text-align: center; }}
+  .lb-viewport #lbImg {{ max-width: 90vw; max-height: 80vh; object-fit: contain; display: block; background: #fff; margin: auto; }}
+  .lb-sheet-wrap {{ position: relative; display: inline-block; background: #fff; line-height: 0; }}
+  .lb-sheet-wrap img {{ display: block; max-width: none; height: auto; }}
+  .lb-pulse-box {{ position: absolute; pointer-events: none; box-sizing: border-box; border: 3px solid #dc2626; border-radius: 4px; background: rgba(254, 240, 138, 0.30); min-width: 26px; min-height: 26px; transform: translate(-50%, -50%); opacity: 0; }}
+  .lb-pulse-box.pulsing {{ animation: lbPulseRing 5s ease-out forwards; }}
+  @keyframes lbPulseRing {{
+    0%   {{ opacity: 1; box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.85), 0 0 14px rgba(220, 38, 38, 0.65); }}
+    12%  {{ opacity: 1; box-shadow: 0 0 0 10px rgba(220, 38, 38, 0.15), 0 0 18px rgba(220, 38, 38, 0.5); }}
+    25%  {{ opacity: 1; box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.85), 0 0 14px rgba(220, 38, 38, 0.65); }}
+    38%  {{ opacity: 1; box-shadow: 0 0 0 10px rgba(220, 38, 38, 0.15), 0 0 18px rgba(220, 38, 38, 0.5); }}
+    52%  {{ opacity: 1; box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.85), 0 0 14px rgba(220, 38, 38, 0.65); }}
+    66%  {{ opacity: 1; box-shadow: 0 0 0 10px rgba(220, 38, 38, 0.15), 0 0 18px rgba(220, 38, 38, 0.5); }}
+    82%  {{ opacity: 0.9; box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.35); }}
+    100% {{ opacity: 0; box-shadow: 0 0 0 12px rgba(220, 38, 38, 0); }}
+  }}
 </style>
 </head>
 <body>
@@ -1464,8 +1540,26 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
 <div class="toast" id="toast"></div>
 <div class="lightbox" id="lightbox">
   <div class="lb-inner">
-    <div class="lb-bar"><span id="lbCaption"></span><div class="lb-actions"><a id="lbPdfLink" class="btn-link" target="_blank" data-open-inline="1" style="display:none">Abrir PDF</a><button class="lb-close" id="lbClose">Fechar (Esc)</button></div></div>
-    <img id="lbImg" alt="Recorte ampliado">
+    <div class="lb-bar">
+      <span id="lbCaption"></span>
+      <div class="lb-actions">
+        <button type="button" class="lb-btn active" id="lbModeCrop" style="display:none">Recorte</button>
+        <button type="button" class="lb-btn" id="lbModeSheet" style="display:none">Folha inteira</button>
+        <button type="button" class="lb-btn lb-btn-pulse" id="lbPulseBtn" style="display:none">Destacar (5s)</button>
+        <button type="button" class="lb-btn" id="lbZoomOut" style="display:none" title="Reduzir zoom">−</button>
+        <button type="button" class="lb-btn" id="lbZoomReset" style="display:none" title="Ajustar à janela">100%</button>
+        <button type="button" class="lb-btn" id="lbZoomIn" style="display:none" title="Ampliar zoom">+</button>
+        <a id="lbPdfLink" class="btn-link" target="_blank" data-open-inline="1" style="display:none">Abrir PDF</a>
+        <button type="button" class="lb-close" id="lbClose">Fechar (Esc)</button>
+      </div>
+    </div>
+    <div class="lb-viewport" id="lbViewport">
+      <img id="lbImg" alt="Recorte ampliado">
+      <div class="lb-sheet-wrap" id="lbSheetWrap" style="display:none">
+        <img id="lbSheetImg" alt="Folha inteira">
+        <div id="lbPulseBox" class="lb-pulse-box"></div>
+      </div>
+    </div>
   </div>
 </div>
 <script id="report-data" type="application/json">{embedded_json}</script>
@@ -1550,7 +1644,14 @@ const resolveRelHref = (relPath, page, fallbackFileUri) => {{
   }}
   return fallbackFileUri || "";
 }};
-const pdfPageUrl = (relPath, fileUri, page) => resolveRelHref(relPath, page || 1, fileUri);
+const pdfPageUrl = (relPath, fileUri, page, bbox) => {{
+  const pg = page || 1;
+  const enc = encodeRelPath(relPath);
+  if (enc && location.protocol.startsWith("http") && bbox) {{
+    return "/project-file/" + enc + "?highlight_page=" + pg + "&bbox=" + encodeURIComponent(bbox) + "#page=" + pg;
+  }}
+  return resolveRelHref(relPath, pg, fileUri);
+}};
 let toastTimer = null;
 function showToast(msg) {{
   const el = document.getElementById("toast");
@@ -1796,12 +1897,14 @@ function renderRightPanel(opts) {{
   if (crops.length) {{
     html += `<div class="card"><h3>Recortes Visuais (${{crops.length}})</h3><div class="gallery-grid">${{crops.slice(0, 12).map(c => {{
       const pg = c.page || 1;
-      const pdfHref = pdfPageUrl(c.rel_path, c.fileUri, pg);
+      const pdfHref = pdfPageUrl(c.rel_path, c.fileUri, pg, c.bbox || "");
+      const sheetBtn = c.pageRelPath ? `<button type="button" class="btn-sheet" data-open-sheet="1">Na folha</button>` : "";
       const pdfBtn = pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg)}})</a>` : "";
+      const nb = Array.isArray(c.normBbox) ? c.normBbox.join(",") : "";
       return `
-      <div class="thumb-card" data-crop="${{esc(c.cropRelPath)}}" data-cap="${{esc(c.caption)}}" data-pdf-href="${{esc(pdfHref)}}" data-pdf-page="${{esc(pg)}}">
+      <div class="thumb-card" data-crop="${{esc(c.cropRelPath)}}" data-cap="${{esc(c.caption)}}" data-pdf-href="${{esc(pdfHref)}}" data-pdf-page="${{esc(pg)}}" data-page-img="${{esc(c.pageRelPath || "")}}" data-norm-bbox="${{esc(nb)}}" data-bbox="${{esc(c.bbox || "")}}">
         <img src="${{esc(c.cropRelPath)}}" loading="lazy" alt="${{esc(c.caption)}}">
-        <div class="thumb-cap"><span>${{esc(c.caption)}}</span>${{pdfBtn}}</div>
+        <div class="thumb-cap"><span>${{esc(c.caption)}}</span><span class="thumb-actions">${{sheetBtn}}${{pdfBtn}}</span></div>
       </div>`;
     }}).join("")}}</div></div>`;
   }}
@@ -1877,6 +1980,9 @@ function renderCenter() {{
       </div>`;
     const crops = evs.filter(e => e.cropRelPath).map(e => ({{
       cropRelPath: e.cropRelPath,
+      pageRelPath: e.pageRelPath || "",
+      normBbox: e.normBbox || null,
+      bbox: e.bbox || "",
       caption: `${{e.doc_code || e.rel_path}} · p.${{e.page || 1}} · ${{e.location}}`,
       rel_path: e.rel_path || "",
       fileUri: e.fileUri || "",
@@ -1918,6 +2024,9 @@ function renderCenter() {{
           seenCrop.add(e.cropRelPath);
           areaCrops.push({{
             cropRelPath: e.cropRelPath,
+            pageRelPath: e.pageRelPath || "",
+            normBbox: e.normBbox || null,
+            bbox: e.bbox || "",
             caption: `${{t.tag}} · p.${{e.page || 1}} · ${{e.location}}`,
             rel_path: e.rel_path || a.rel_path || "",
             fileUri: e.fileUri || a.fileUri || "",
@@ -1981,6 +2090,9 @@ function renderCenter() {{
     const qRow = quantifiedBom.find(q => q.codigo === item.codigo);
     const bomCrops = ((qRow && qRow.crops) || []).map(c => ({{
       cropRelPath: c.cropRelPath,
+      pageRelPath: c.pageRelPath || "",
+      normBbox: c.normBbox || null,
+      bbox: c.bbox || "",
       caption: `${{item.codigo}} · ${{c.doc_code || ""}} · ${{c.location || ""}}`,
       rel_path: c.rel_path || "",
       fileUri: c.fileUri || "",
@@ -2028,6 +2140,9 @@ function renderCenter() {{
           seenC.add(e.cropRelPath);
           relCrops.push({{
             cropRelPath: e.cropRelPath,
+            pageRelPath: e.pageRelPath || "",
+            normBbox: e.normBbox || null,
+            bbox: e.bbox || "",
             caption: `${{a.doc_code}} · ${{t.tag}}`,
             rel_path: e.rel_path || a.rel_path || "",
             fileUri: e.fileUri || a.fileUri || "",
@@ -2164,8 +2279,101 @@ document.getElementById("treeSearch").addEventListener("input", renderTree);
 document.getElementById("onlyPending").addEventListener("change", renderTree);
 
 const lb = document.getElementById("lightbox");
-function openLightbox(card) {{
-  document.getElementById("lbImg").src = card.dataset.crop;
+const lbState = {{ mode: "crop", crop: "", pageImg: "", normBbox: null, zoom: 1.5 }};
+
+function triggerLbPulse() {{
+  const box = document.getElementById("lbPulseBox");
+  if (!box || !lbState.normBbox) return;
+  box.classList.remove("pulsing");
+  void box.offsetWidth;
+  box.classList.add("pulsing");
+}}
+
+function applySheetZoom(zoom, centerOnBox) {{
+  const vp = document.getElementById("lbViewport");
+  const img = document.getElementById("lbSheetImg");
+  if (!vp || !img) return;
+  lbState.zoom = Math.max(0.5, Math.min(4.0, zoom));
+  const baseW = Math.max(400, vp.clientWidth - 28);
+  img.style.width = Math.round(baseW * lbState.zoom) + "px";
+  const zr = document.getElementById("lbZoomReset");
+  if (zr) zr.textContent = Math.round(lbState.zoom * 100) + "%";
+  if (centerOnBox && lbState.normBbox) {{
+    const [nx0, ny0, nx1, ny1] = lbState.normBbox;
+    const cx = (nx0 + nx1) / 2;
+    const cy = (ny0 + ny1) / 2;
+    requestAnimationFrame(() => {{
+      const wrap = document.getElementById("lbSheetWrap");
+      if (!wrap) return;
+      const w = wrap.offsetWidth || img.offsetWidth;
+      const h = wrap.offsetHeight || img.offsetHeight;
+      vp.scrollLeft = Math.max(0, Math.round(w * cx - vp.clientWidth / 2));
+      vp.scrollTop = Math.max(0, Math.round(h * cy - vp.clientHeight / 2));
+    }});
+  }}
+}}
+
+function setLbMode(mode) {{
+  const hasSheet = Boolean(lbState.pageImg);
+  lbState.mode = (mode === "sheet" && hasSheet) ? "sheet" : "crop";
+  const isSheet = lbState.mode === "sheet";
+  const vp = document.getElementById("lbViewport");
+  const cropImg = document.getElementById("lbImg");
+  const sheetWrap = document.getElementById("lbSheetWrap");
+  const sheetImg = document.getElementById("lbSheetImg");
+  const pulseBox = document.getElementById("lbPulseBox");
+  const btnCrop = document.getElementById("lbModeCrop");
+  const btnSheet = document.getElementById("lbModeSheet");
+  const btnPulse = document.getElementById("lbPulseBtn");
+  const btnZOut = document.getElementById("lbZoomOut");
+  const btnZRst = document.getElementById("lbZoomReset");
+  const btnZIn = document.getElementById("lbZoomIn");
+
+  if (btnCrop) {{ btnCrop.style.display = hasSheet ? "inline-flex" : "none"; btnCrop.classList.toggle("active", !isSheet); }}
+  if (btnSheet) {{ btnSheet.style.display = hasSheet ? "inline-flex" : "none"; btnSheet.classList.toggle("active", isSheet); }}
+  [btnPulse, btnZOut, btnZRst, btnZIn].forEach(b => {{ if (b) b.style.display = isSheet ? "inline-flex" : "none"; }});
+
+  if (vp) vp.classList.toggle("sheet-mode", isSheet);
+  if (cropImg) cropImg.style.display = isSheet ? "none" : "block";
+  if (sheetWrap) sheetWrap.style.display = isSheet ? "inline-block" : "none";
+
+  if (isSheet && sheetImg) {{
+    if (lbState.normBbox && pulseBox) {{
+      const [nx0, ny0, nx1, ny1] = lbState.normBbox;
+      const cx = (nx0 + nx1) / 2;
+      const cy = (ny0 + ny1) / 2;
+      const nw = Math.max(0.014, (nx1 - nx0) + 0.008);
+      const nh = Math.max(0.014, (ny1 - ny0) + 0.008);
+      pulseBox.style.left = (cx * 100) + "%";
+      pulseBox.style.top = (cy * 100) + "%";
+      pulseBox.style.width = (nw * 100) + "%";
+      pulseBox.style.height = (nh * 100) + "%";
+      pulseBox.style.display = "block";
+    }} else if (pulseBox) {{
+      pulseBox.style.display = "none";
+    }}
+    const onReady = () => {{
+      applySheetZoom(1.6, true);
+      triggerLbPulse();
+    }};
+    if (sheetImg.getAttribute("src") !== lbState.pageImg) {{
+      sheetImg.onload = onReady;
+      sheetImg.src = lbState.pageImg;
+    }} else if (sheetImg.complete && sheetImg.naturalWidth > 0) {{
+      onReady();
+    }} else {{
+      sheetImg.onload = onReady;
+    }}
+  }}
+}}
+
+function openLightbox(card, initialMode = "crop") {{
+  lbState.crop = card.dataset.crop || "";
+  lbState.pageImg = card.dataset.pageImg || "";
+  const nbRaw = (card.dataset.normBbox || "").split(",").map(Number).filter(n => Number.isFinite(n));
+  lbState.normBbox = nbRaw.length === 4 ? nbRaw : null;
+
+  document.getElementById("lbImg").src = lbState.crop;
   document.getElementById("lbCaption").textContent = card.dataset.cap || "";
   const pdfLink = document.getElementById("lbPdfLink");
   const href = card.dataset.pdfHref || "";
@@ -2181,14 +2389,24 @@ function openLightbox(card) {{
     }}
   }}
   lb.classList.add("open");
+  setLbMode(initialMode);
 }}
+
+document.getElementById("lbModeCrop").addEventListener("click", () => setLbMode("crop"));
+document.getElementById("lbModeSheet").addEventListener("click", () => setLbMode("sheet"));
+document.getElementById("lbPulseBtn").addEventListener("click", () => {{ applySheetZoom(lbState.zoom, true); triggerLbPulse(); }});
+document.getElementById("lbZoomOut").addEventListener("click", () => applySheetZoom(lbState.zoom * 0.8, false));
+document.getElementById("lbZoomReset").addEventListener("click", () => applySheetZoom(1.0, true));
+document.getElementById("lbZoomIn").addEventListener("click", () => applySheetZoom(lbState.zoom * 1.25, false));
+
 document.getElementById("rightPane").addEventListener("click", (e) => {{
   const chip = e.target.closest("[data-type][data-id]");
   if (chip) {{ selectNode(chip.dataset.type, chip.dataset.id); return; }}
   if (e.target.closest("a")) return;
+  const sheetBtn = e.target.closest("[data-open-sheet]");
   const card = e.target.closest("[data-crop]");
   if (!card) return;
-  openLightbox(card);
+  openLightbox(card, sheetBtn ? "sheet" : "crop");
 }});
 document.getElementById("lbClose").addEventListener("click", () => lb.classList.remove("open"));
 lb.addEventListener("click", (e) => {{ if (e.target === lb) lb.classList.remove("open"); }});
@@ -2295,12 +2513,14 @@ function renderQuantDetail(code) {{
 
   const cropsHtml = crops.length ? `<div class="gallery-grid">${{crops.map(c => {{
     const pg = c.page || 1;
-    const pdfHref = pdfPageUrl(c.rel_path, c.fileUri, pg);
+    const pdfHref = pdfPageUrl(c.rel_path, c.fileUri, pg, c.bbox || "");
+    const sheetBtn = c.pageRelPath ? `<button type="button" class="btn-sheet" data-open-sheet="1">Na folha</button>` : "";
     const pdfBtn = pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg)}})</a>` : "";
+    const nb = Array.isArray(c.normBbox) ? c.normBbox.join(",") : "";
     return `
-    <div class="thumb-card" data-crop="${{esc(c.cropRelPath)}}" data-cap="${{esc((r.codigo) + ' · ' + (c.doc_code || '') + ' · ' + (c.location || ''))}}" data-pdf-href="${{esc(pdfHref)}}" data-pdf-page="${{esc(pg)}}">
+    <div class="thumb-card" data-crop="${{esc(c.cropRelPath)}}" data-cap="${{esc((r.codigo) + ' · ' + (c.doc_code || '') + ' · ' + (c.location || ''))}}" data-pdf-href="${{esc(pdfHref)}}" data-pdf-page="${{esc(pg)}}" data-page-img="${{esc(c.pageRelPath || "")}}" data-norm-bbox="${{esc(nb)}}" data-bbox="${{esc(c.bbox || "")}}">
       <img src="${{esc(c.cropRelPath)}}" loading="lazy" alt="${{esc(c.doc_code || r.codigo)}}">
-      <div class="thumb-cap"><span>${{esc(c.doc_code)}} · ${{esc(c.location)}}</span>${{pdfBtn}}</div>
+      <div class="thumb-cap"><span>${{esc(c.doc_code)}} · ${{esc(c.location)}}</span><span class="thumb-actions">${{sheetBtn}}${{pdfBtn}}</span></div>
     </div>`;
   }}).join("")}}</div>` : '<div class="muted">Sem recorte PDF com bbox para este item (execute com --with-crops ou item apenas de planilha).</div>';
 
@@ -2396,9 +2616,10 @@ document.getElementById("qDetailPane").addEventListener("click", (e) => {{
     rows.forEach(rw => tbody.appendChild(rw));
     return;
   }}
+  const sheetBtn = e.target.closest("[data-open-sheet]");
   const card = e.target.closest("[data-crop]");
   if (card && !e.target.closest("a")) {{
-    openLightbox(card);
+    openLightbox(card, sheetBtn ? "sheet" : "crop");
     return;
   }}
   const btn = e.target.closest("[data-qval-set]");
