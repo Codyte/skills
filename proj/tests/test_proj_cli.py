@@ -1353,7 +1353,7 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertTrue(ev.get("bbox"))
 
             html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
-            for needle in ("lbPulseBox", "lbModeSheet", "lbPulseRing", "Na folha", "highlight_page", 'data-mode="plan2d"', "plan2dView", "p2dHotspots", "p2dViewport"):
+            for needle in ("lbPulseBox", "lbModeSheet", "lbPulseRing", "Na folha", "highlight_page", 'data-mode="plan2d"', "plan2dView", "p2dHotspots", "p2dViewport", "p2dTreeContainer", "p2dTreeSearch", "planSplitLeft", "planSplitRight"):
                 self.assertIn(needle, html_text)
             # Verify interactivePages + clickable TAG hotspots on areasSummary
             ip_areas = [a for a in model["areasSummary"] if a.get("interactivePages")]

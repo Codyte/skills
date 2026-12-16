@@ -961,7 +961,7 @@ def _render_evidence_crops(
         rel_pg = f"crops/pages/{page_counter}_{stem}_p{page_num_1}.png"
         os.makedirs(long_path(pages_dir), exist_ok=True)
         max_dim = max(pg.rect.width, pg.rect.height)
-        scale = min(2.0, max(0.5, target_max_dim / max_dim)) if max_dim > 0 else 1.0
+        scale = min(3.0, max(0.5, target_max_dim / max_dim)) if max_dim > 0 else 1.0
         p_pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=True, alpha=False)
         if p_pix.n == 3 and p_pix.width > 0 and p_pix.height > 0:
             p_pix = pymupdf.Pixmap(
@@ -1013,7 +1013,7 @@ def _render_evidence_crops(
                 written_files.append(strip_long_path(os.path.abspath(out_png)))
 
                 clean_abs = strip_long_path(os.path.abspath(abs_pdf))
-                rel_page = _ensure_page_png(doc, clean_abs, page_num, 2200.0 if clean_abs in area_pdf_set else 1800.0)
+                rel_page = _ensure_page_png(doc, clean_abs, page_num, 4800.0 if clean_abs in area_pdf_set else 1800.0)
                 if rel_page:
                     pw = page.rect.width or 1.0
                     ph = page.rect.height or 1.0
@@ -1056,7 +1056,7 @@ def _render_evidence_crops(
             for pno in pages_needed:
                 if pno < 1 or pno > len(doc):
                     continue
-                rel_pg = _ensure_page_png(doc, abs_pdf, pno, 2200.0)
+                rel_pg = _ensure_page_png(doc, abs_pdf, pno, 4800.0)
                 if not rel_pg:
                     continue
                 page = doc[pno - 1]
@@ -1506,15 +1506,14 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .bom7002-view.active {{ display: grid; }}
   .graph-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 380px; min-height: 0; }}
   .graph-view.active {{ display: grid; }}
-  .plan2d-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 400px; min-height: 0; }}
+  .plan2d-view {{ flex: 1; display: none; grid-template-columns: 280px 6px 1fr 6px 360px; min-height: 0; }}
   .plan2d-view.active {{ display: grid; }}
   @media (max-width: 1100px) {{ .bom7002-view.active, .graph-view.active, .plan2d-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
-  .p2d-select {{ max-width: 300px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; font-weight: 600; background: #fff; color: var(--text); }}
-  .p2d-pages {{ display: inline-flex; gap: 4px; align-items: center; }}
+  .p2d-active-pill {{ font-size: 12px; font-weight: 700; color: #0f172a; background: #e0f2fe; border: 1px solid #93c5fd; border-radius: 6px; padding: 4px 9px; white-space: nowrap; }}
   .p2d-viewport {{ flex: 1; position: relative; overflow: hidden; background: #1e293b; cursor: grab; user-select: none; min-height: 360px; }}
   .p2d-viewport.dragging {{ cursor: grabbing; }}
   .p2d-stage {{ position: absolute; left: 0; top: 0; transform-origin: 0 0; line-height: 0; background: #fff; box-shadow: 0 8px 28px rgba(0,0,0,.45); }}
-  .p2d-stage img {{ display: block; max-width: none; pointer-events: none; user-select: none; }}
+  .p2d-stage img {{ display: block; max-width: none; pointer-events: none; user-select: none; image-rendering: auto; }}
   .p2d-hotspots {{ position: absolute; inset: 0; pointer-events: none; }}
   .p2d-hotspots.hide-boxes .p2d-spot:not(.selected):not(.match) {{ opacity: 0; border-color: transparent; background: transparent; }}
   .p2d-spot {{ position: absolute; pointer-events: auto; box-sizing: border-box; border: 2px solid #16a34a; background: rgba(22, 163, 74, 0.14); border-radius: 3px; cursor: pointer; min-width: 18px; min-height: 16px; transform: translate(-50%, -50%); transition: box-shadow 0.12s, background 0.12s; }}
@@ -1686,10 +1685,22 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   </aside>
 </div>
 <div class="plan2d-view" id="plan2dView">
-  <section class="pane">
+  <aside class="pane">
+    <div class="pane-head">
+      <div class="search-row">
+        <input type="search" id="p2dTreeSearch" placeholder="Filtrar planta, disciplina, pasta...">
+        <div class="chk-row">
+          <button type="button" class="crumb-back" id="p2dCollapseBtn" style="margin:0" title="Fechar todas as pastas">Comprimir tudo</button>
+          <span id="p2dTreeCount"></span>
+        </div>
+      </div>
+    </div>
+    <div class="pane-body" id="p2dTreeContainer"></div>
+  </aside>
+  <div class="pane-splitter" id="planSplitLeft" title="Arraste para redimensionar"></div>
+  <main class="pane">
     <div class="q-toolbar">
-      <select class="p2d-select" id="p2dAreaSelect" title="Selecionar planta"></select>
-      <div class="p2d-pages" id="p2dPages"></div>
+      <span class="p2d-active-pill" id="p2dActiveBadge">—</span>
       <input type="search" id="p2dSearch" placeholder="Localizar TAG na planta..." style="flex:1;min-width:150px;">
       <button type="button" class="q-pill active" data-p2dfilter="all">Todos</button>
       <button type="button" class="q-pill" data-p2dfilter="OK">OK</button>
@@ -1713,8 +1724,8 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#f59e0b"></span>Busca</span>
       <span class="g-stats" id="p2dStats"></span>
     </div>
-  </section>
-  <div class="pane-splitter" id="planSplitter" title="Arraste para redimensionar"></div>
+  </main>
+  <div class="pane-splitter" id="planSplitRight" title="Arraste para redimensionar"></div>
   <aside class="pane">
     <div class="pane-head"><strong id="p2dDetailTitle">Inspetor da Planta 2D</strong></div>
     <div class="pane-body" id="p2dDetailPane"><div class="empty">Clique em qualquer TAG destacado na planta 2D para ver toda a documentação, cabos, materiais e recortes.</div></div>
@@ -4398,29 +4409,88 @@ function renderPlanDetail() {{
     </div>`;
 }}
 
+const p2dOpenKeys = new Set();
+
+function renderPlanTree() {{
+  const tc = document.getElementById("p2dTreeContainer");
+  const cntEl = document.getElementById("p2dTreeCount");
+  if (!tc) return;
+  const prevScroll = tc.scrollTop;
+  const q = (document.getElementById("p2dTreeSearch") && document.getElementById("p2dTreeSearch").value) || "";
+  const searching = Boolean(q.trim());
+  const detOpen = (key) => ((searching || p2dOpenKeys.has(key)) ? "open" : "");
+
+  const groups = new Map();
+  let shownAreas = 0;
+  for (const a of p2dAreas) {{
+    const grp = areaGroupLabel(a);
+    const hay = [a.doc_code, a.doc_title, a.rel_path, grp].join(" ");
+    if (!matchesQuery(hay, q)) continue;
+    shownAreas++;
+    if (!groups.has(grp)) groups.set(grp, []);
+    groups.get(grp).push(a);
+  }}
+
+  if (cntEl) cntEl.textContent = `${{shownAreas}} planta(s)`;
+  if (!shownAreas) {{
+    tc.innerHTML = '<div class="muted" style="padding:10px">Nenhuma planta 2D encontrada.</div>';
+    return;
+  }}
+
+  const html = Array.from(groups.entries())
+    .sort((a, b) => a[0].localeCompare(b[0], "pt-BR", {{ numeric: true }}))
+    .map(([grp, list]) => {{
+      const gKey = "p2d:grp:" + grp;
+      const itemsHtml = list.map(a => {{
+        const pgs = a.interactivePages || [];
+        const totSpots = pgs.reduce((acc, p) => acc + (p.hotspots || []).length, 0);
+        if (pgs.length <= 1) {{
+          const active = (p2dState.areaRel === a.rel_path && p2dState.pageIdx === 0) ? "active" : "";
+          return `<button type="button" class="node-btn ${{active}}" data-p2d-area="${{esc(a.rel_path)}}" data-p2d-pidx="0" title="${{esc(a.doc_title || a.rel_path)}}">
+            <span class="dot dot-${{a.orphanCount ? "LAYOUT_ONLY" : "OK"}}"></span>
+            <span>${{esc(a.doc_code)}}</span>
+            <span class="node-sub">${{totSpots}} TAGs</span>
+          </button>`;
+        }}
+        const aKey = "p2d:area:" + a.rel_path;
+        const isAreaOpen = searching || p2dOpenKeys.has(aKey) || p2dState.areaRel === a.rel_path;
+        const subBtns = pgs.map((pg, idx) => {{
+          const active = (p2dState.areaRel === a.rel_path && p2dState.pageIdx === idx) ? "active" : "";
+          return `<button type="button" class="node-btn ${{active}}" data-p2d-area="${{esc(a.rel_path)}}" data-p2d-pidx="${{idx}}">
+            <span class="dot dot-OK"></span>
+            <span>p.${{pg.page}}</span>
+            <span class="node-sub">${{(pg.hotspots || []).length}} TAGs</span>
+          </button>`;
+        }}).join("");
+        return `<details class="area-node" data-p2d-tkey="${{esc(aKey)}}" ${{isAreaOpen ? "open" : ""}}>
+          <summary title="${{esc(a.doc_title || a.rel_path)}}"><div class="area-top"><span>${{esc(a.doc_code)}}</span><span class="pill-meta">${{pgs.length}} fls · ${{totSpots}}</span></div></summary>
+          <div>${{subBtns}}</div>
+        </details>`;
+      }}).join("");
+      const isGrpOpen = searching || p2dOpenKeys.has(gKey) || list.some(a => a.rel_path === p2dState.areaRel);
+      return `<details class="tree-sec" data-p2d-tkey="${{esc(gKey)}}" ${{isGrpOpen ? "open" : ""}}>
+        <summary><span>${{esc(grp)}}</span><span>${{list.length}}</span></summary>
+        <div class="tree-list">${{itemsHtml}}</div>
+      </details>`;
+    }}).join("");
+
+  tc.innerHTML = html;
+  tc.scrollTop = prevScroll;
+}}
+
 function loadPlanArea(areaRel, pageIdx = 0, targetTag = null) {{
   const a = p2dAreas.find(x => x.rel_path === areaRel) || p2dAreas[0];
-  if (!a) {{ renderPlanHotspots(); renderPlanDetail(); return; }}
+  if (!a) {{ renderPlanTree(); renderPlanHotspots(); renderPlanDetail(); return; }}
   p2dState.areaRel = a.rel_path;
   p2dState.pageIdx = Math.max(0, Math.min((a.interactivePages || []).length - 1, pageIdx));
   p2dState.selectedTag = targetTag || null;
   p2dState.selectedSpotIdx = -1;
 
-  const sel = document.getElementById("p2dAreaSelect");
-  if (sel && sel.value !== a.rel_path) sel.value = a.rel_path;
-
-  const pagesEl = document.getElementById("p2dPages");
-  if (pagesEl) {{
-    if (a.interactivePages.length > 1) {{
-      pagesEl.innerHTML = a.interactivePages.map((pg, idx) =>
-        `<button type="button" class="q-pill ${{idx === p2dState.pageIdx ? "active" : ""}}" data-p2d-pidx="${{idx}}">p.${{pg.page}}</button>`
-      ).join("");
-    }} else {{
-      pagesEl.innerHTML = "";
-    }}
-  }}
-
   const pg = _curPlanPage();
+  const badge = document.getElementById("p2dActiveBadge");
+  if (badge) badge.textContent = pg ? `${{a.doc_code}} · p.${{pg.page}}` : a.doc_code;
+  renderPlanTree();
+
   const img = document.getElementById("p2dImg");
   if (pg && img) {{
     const onImgReady = () => {{
@@ -4464,22 +4534,30 @@ function ensurePlan2dInit() {{
   if (p2dState.inited) return;
   p2dState.inited = true;
 
-  const sel = document.getElementById("p2dAreaSelect");
-  if (sel) {{
-    sel.innerHTML = p2dAreas.length
-      ? p2dAreas.map(a => {{
-          const tot = (a.interactivePages || []).reduce((acc, p) => acc + (p.hotspots || []).length, 0);
-          return `<option value="${{esc(a.rel_path)}}">${{esc(a.doc_code)}} · ${{esc((a.doc_title || "").slice(0, 34))}} (${{tot}} TAGs)</option>`;
-        }}).join("")
-      : '<option value="">Sem plantas 2D indexadas</option>';
-    sel.addEventListener("change", () => loadPlanArea(sel.value, 0, null));
+  const p2dTreeEl = document.getElementById("p2dTreeContainer");
+  if (p2dTreeEl) {{
+    p2dTreeEl.addEventListener("toggle", (e) => {{
+      const det = e.target;
+      if (det && det.tagName === "DETAILS" && det.dataset.p2dTkey) {{
+        if (det.open) p2dOpenKeys.add(det.dataset.p2dTkey);
+        else p2dOpenKeys.delete(det.dataset.p2dTkey);
+      }}
+    }}, true);
+    p2dTreeEl.addEventListener("click", (e) => {{
+      const btn = e.target.closest("[data-p2d-area][data-p2d-pidx]");
+      if (!btn) return;
+      loadPlanArea(btn.dataset.p2dArea, Number(btn.dataset.p2dPidx), null);
+    }});
   }}
-
-  document.getElementById("p2dPages").addEventListener("click", (e) => {{
-    const b = e.target.closest("[data-p2d-pidx]");
-    if (!b) return;
-    loadPlanArea(p2dState.areaRel, Number(b.dataset.p2dPidx), null);
-  }});
+  const p2dTreeSearchEl = document.getElementById("p2dTreeSearch");
+  if (p2dTreeSearchEl) p2dTreeSearchEl.addEventListener("input", renderPlanTree);
+  const p2dColBtn = document.getElementById("p2dCollapseBtn");
+  if (p2dColBtn) {{
+    p2dColBtn.addEventListener("click", () => {{
+      p2dOpenKeys.clear();
+      document.querySelectorAll("#p2dTreeContainer details[open]").forEach(d => {{ d.open = false; }});
+    }});
+  }}
 
   document.querySelectorAll(".q-pill[data-p2dfilter]").forEach(b => {{
     b.addEventListener("click", () => {{
@@ -4651,7 +4729,7 @@ function ensurePlan2dInit() {{
 }}
 
 // ---- Draggable Pane Splitters ----
-let expLeftW = 300, expRightW = 340, bomRightW = 420, graphRightW = 380, planRightW = 400;
+let expLeftW = 300, expRightW = 340, bomRightW = 420, graphRightW = 380, planLeftW = 280, planRightW = 360;
 function bindSplitter(splitterId, onDrag) {{
   const el = document.getElementById(splitterId);
   if (!el) return;
@@ -4685,9 +4763,13 @@ bindSplitter("graphSplitter", (cx, vw) => {{
   document.getElementById("graphView").style.gridTemplateColumns = `1fr 6px ${{graphRightW}}px`;
   if (gState.inited) {{ resizeGraphCanvas(); drawGraph(); }}
 }});
-bindSplitter("planSplitter", (cx, vw) => {{
-  planRightW = Math.round(Math.max(280, Math.min(vw * 0.65, vw - cx)));
-  document.getElementById("plan2dView").style.gridTemplateColumns = `1fr 6px ${{planRightW}}px`;
+bindSplitter("planSplitLeft", (cx, vw) => {{
+  planLeftW = Math.round(Math.max(190, Math.min(vw * 0.45, cx)));
+  document.getElementById("plan2dView").style.gridTemplateColumns = `${{planLeftW}}px 6px 1fr 6px ${{planRightW}}px`;
+}});
+bindSplitter("planSplitRight", (cx, vw) => {{
+  planRightW = Math.round(Math.max(260, Math.min(vw * 0.55, vw - cx)));
+  document.getElementById("plan2dView").style.gridTemplateColumns = `${{planLeftW}}px 6px 1fr 6px ${{planRightW}}px`;
 }});
 
 renderTree();
