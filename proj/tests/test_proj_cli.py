@@ -717,7 +717,7 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertIn("SUP-999", full_csv)
 
             html_text = (out_dir / "report.html").read_text(encoding="utf-8")
-            self.assertIn("Exportar Validação CSV", html_text)
+            self.assertIn("Exportar Validação (Excel)", html_text)
             self.assertIn("localStorage", html_text)
             self.assertIn("Sobreposição:", html_text)
             self.assertIn("Sem ocorrência no Projeto", html_text)
@@ -849,7 +849,7 @@ class TestProfilesAndReport(unittest.TestCase):
 
             html_text = (out_dir / "report.html").read_text(encoding="utf-8")
             self.assertIn("Lista de Materiais (7002 + Quantidades)", html_text)
-            self.assertIn("Exportar Lista Quantificada (CSV)", html_text)
+            self.assertIn("Exportar Lista Quantificada (Excel)", html_text)
             self.assertIn("bom7002View", html_text)
 
     def test_source_c_quant_xlsx_bom_crops_and_sortable_resizable_html(self) -> None:
@@ -1381,6 +1381,90 @@ class TestProfilesAndReport(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=2)
+
+    def test_styled_xlsx_export_ooxml_validity(self) -> None:
+        """buildStyledXlsx in report.html produces a valid OOXML .xlsx with table, autofilter, and styles."""
+        import re
+        import subprocess
+        import xml.etree.ElementTree as ET
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "xlsx_exp_proj"
+            _make_pdf(proj_dir / "02 - Inst" / "&CR-J-ZH 8006_Rev.0.pdf", ["Capa"], annots_page1=["DR2"])
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(conn, str(rep_dir), formats=("html",), profile_name="linde", scope="ALL")
+            finally:
+                conn.close()
+
+            html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("Exportar Validação (Excel)", html_text)
+            self.assertIn("Exportar Lista Quantificada (Excel)", html_text)
+            self.assertIn("function buildStyledXlsx", html_text)
+
+            if not shutil.which("node"):
+                return
+
+            # Extract pure-JS XLSX builder block from report.html and execute it in Node
+            m = re.search(
+                r"(const _XLSX_CRC_TABLE = .*?function buildStyledXlsx\(sheetName, columns, rows\) \{.*?return _xlsxBuildZip\(entries\);\n\})",
+                html_text,
+                flags=re.S,
+            )
+            self.assertIsNotNone(m, "Could not locate buildStyledXlsx in report.html")
+            out_xlsx = rep_dir / "test_export.xlsx"
+            runner = rep_dir / "_run_xlsx.mjs"
+            runner.write_text(
+                m.group(1)
+                + "\nimport fs from 'fs';\n"
+                + "const cols = [\n"
+                + "  { name: 'ITEM', width: 8, kind: 'int' },\n"
+                + "  { name: 'COD_ENG', width: 18, kind: 'code' },\n"
+                + "  { name: 'DESCRICAO', width: 50, kind: 'wrap' },\n"
+                + "  { name: 'QTD_TOTAL', width: 14, kind: 'dec' },\n"
+                + "  { name: 'STATUS', width: 24, kind: 'status' },\n"
+                + "];\n"
+                + "const rows = [\n"
+                + "  [1, 'DR2', 'UNIÃO MACHO & FÊMEA <1/2\">', 25.5, 'QUANTIFICADO'],\n"
+                + "  [2, 'T2', 'CAIXA DE PASSAGEM', 10, 'QUANTIFICADO_SEM_MEMORIAL'],\n"
+                + "];\n"
+                + "const blob = buildStyledXlsx('Lista_Quantificada', cols, rows);\n"
+                + "const ab = await blob.arrayBuffer();\n"
+                + f"fs.writeFileSync({json.dumps(str(out_xlsx))}, Buffer.from(ab));\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(["node", str(runner)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue(out_xlsx.is_file())
+
+            with zipfile.ZipFile(out_xlsx, "r") as zf:
+                self.assertIsNone(zf.testzip())
+                names = set(zf.namelist())
+                for req in (
+                    "[Content_Types].xml",
+                    "_rels/.rels",
+                    "xl/workbook.xml",
+                    "xl/_rels/workbook.xml.rels",
+                    "xl/styles.xml",
+                    "xl/worksheets/sheet1.xml",
+                    "xl/worksheets/_rels/sheet1.xml.rels",
+                    "xl/tables/table1.xml",
+                ):
+                    self.assertIn(req, names)
+                    # Parse every XML member to guarantee well-formed XML
+                    ET.fromstring(zf.read(req))
+
+                sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                table_xml = zf.read("xl/tables/table1.xml").decode("utf-8")
+                self.assertIn('state="frozen"', sheet_xml)
+                self.assertIn('t="n" s="6"><v>25.5</v>', sheet_xml)
+                self.assertIn('t="n" s="5"><v>1</v>', sheet_xml)
+                self.assertIn("<autoFilter ref=\"A1:E3\"/>", table_xml)
+                self.assertIn("TableStyleMedium2", table_xml)
 
 
 if __name__ == "__main__":

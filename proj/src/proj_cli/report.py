@@ -1493,7 +1493,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   </div>
   <div class="kpis" id="kpiBar"></div>
   <button class="kpi-btn" id="valProgressPill" title="Itens do Memorial validados manualmente"><span>Validados</span><strong id="valCount">0</strong></button>
-  <button class="export-btn" id="exportValBtn">Exportar Validação CSV</button>
+  <button class="export-btn" id="exportValBtn">Exportar Validação (Excel)</button>
 </header>
 <div class="workspace" id="explorerView">
   <aside class="pane">
@@ -1527,7 +1527,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
       <button class="q-pill" data-qfilter="no_mem">Sem Cadastro no 7002</button>
       <button class="q-pill" data-qfilter="all">Todos (<span id="qAllCount">0</span>)</button>
       <input type="search" id="qSearch" placeholder="Filtrar item, código, descrição, família..." style="flex:1;min-width:200px;">
-      <button class="export-btn" id="exportQuantBtn">Exportar Lista Quantificada (CSV)</button>
+      <button class="export-btn" id="exportQuantBtn">Exportar Lista Quantificada (Excel)</button>
     </div>
     <div class="pane-body" style="padding:0;" id="qTableWrap"></div>
   </section>
@@ -2244,9 +2244,296 @@ document.getElementById("centerPane").addEventListener("input", (e) => {{
     saveValMap();
   }}
 }});
+// ---- Pure-JS Styled OOXML (.xlsx) Builder (Zero dependencies, 100% offline) ----
+const _XLSX_CRC_TABLE = (() => {{
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {{
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }}
+  return t;
+}})();
+
+function _xlsxCrc32(bytes) {{
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = _XLSX_CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}}
+
+function _xlsxColLetter(idx) {{
+  let s = "", n = idx + 1;
+  while (n > 0) {{
+    const rem = (n - 1) % 26;
+    s = String.fromCharCode(65 + rem) + s;
+    n = Math.floor((n - 1) / 26);
+  }}
+  return s;
+}}
+
+function _xlsxXmlEsc(val) {{
+  return String(val ?? "")
+    .replace(/[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]/g, "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}}
+
+function _xlsxStatusStyle(val) {{
+  const v = String(val ?? "").trim().toUpperCase();
+  if (v === "QUANTIFICADO" || v === "USED_IN_SCOPE" || v === "VALIDADO" || v === "SIM") return 7;
+  if (v === "QUANTIFICADO_SEM_MEMORIAL" || v === "REVISAR") return 8;
+  if (v === "MISSING_FROM_MEMORIAL" || v === "REJEITAR" || v === "NAO") return 9;
+  if (v === "USO_SEM_QTD" || v === "USED_OTHER_SCOPE") return 10;
+  if (v === "SEM_OCORRENCIA" || v === "UNUSED") return 11;
+  return 2;
+}}
+
+function _xlsxBuildZip(entries) {{
+  const enc = new TextEncoder();
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, content] of entries) {{
+    const nameBytes = enc.encode(name);
+    const dataBytes = typeof content === "string" ? enc.encode(content) : content;
+    const crc = _xlsxCrc32(dataBytes);
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0x5421, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    lh.set(nameBytes, 30);
+    parts.push(lh, dataBytes);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x5421, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    central.push(cd);
+
+    offset += lh.length + dataBytes.length;
+  }}
+  const cdOffset = offset;
+  let cdSize = 0;
+  for (const c of central) {{ parts.push(c); cdSize += c.length; }}
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, cdOffset, true);
+  ev.setUint16(20, 0, true);
+  parts.push(eocd);
+  return new Blob(parts, {{ type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }});
+}}
+
+function buildStyledXlsx(sheetName, columns, rows) {{
+  const safeSheet = _xlsxXmlEsc(String(sheetName || "Dados").replace(/[\\\\/*?:\\[\\]]/g, " ").trim().slice(0, 31) || "Dados");
+  const colCount = columns.length;
+  const lastCol = _xlsxColLetter(colCount - 1);
+  const hasTable = rows.length > 0;
+  const lastRow = rows.length + 1;
+  const refRange = `A1:${{lastCol}}${{lastRow}}`;
+
+  const colsXml = `<cols>${{columns.map((c, idx) => `<col min="${{idx + 1}}" max="${{idx + 1}}" width="${{c.width || 16}}" customWidth="1"/>`).join("")}}</cols>`;
+
+  const hdrCells = columns.map((c, ci) => {{
+    const ref = `${{_xlsxColLetter(ci)}}1`;
+    return `<c r="${{ref}}" t="inlineStr" s="1"><is><t>${{_xlsxXmlEsc(c.name)}}</t></is></c>`;
+  }}).join("");
+  const rowXmls = [`<row r="1" ht="24" customHeight="1">${{hdrCells}}</row>`];
+
+  for (let ri = 0; ri < rows.length; ri++) {{
+    const rnum = ri + 2;
+    const rvals = rows[ri];
+    const cells = columns.map((c, ci) => {{
+      const ref = `${{_xlsxColLetter(ci)}}${{rnum}}`;
+      const raw = rvals[ci];
+      const kind = c.kind || "text";
+      if (raw === null || raw === undefined || raw === "") {{
+        const emptyS = kind === "wrap" ? 3 : 2;
+        return `<c r="${{ref}}" s="${{emptyS}}"/>`;
+      }}
+      if ((kind === "int" || kind === "dec") && typeof raw === "number" && Number.isFinite(raw)) {{
+        const sIdx = kind === "int" ? 5 : 6;
+        return `<c r="${{ref}}" t="n" s="${{sIdx}}"><v>${{raw}}</v></c>`;
+      }}
+      const sVal = String(raw);
+      let sIdx = 2;
+      if (kind === "wrap") sIdx = 3;
+      else if (kind === "code") sIdx = 4;
+      else if (kind === "status") sIdx = _xlsxStatusStyle(sVal);
+      const escTxt = _xlsxXmlEsc(sVal);
+      const spAttr = (sVal.startsWith(" ") || sVal.endsWith(" ")) ? ' xml:space="preserve"' : "";
+      return `<c r="${{ref}}" t="inlineStr" s="${{sIdx}}"><is><t${{spAttr}}>${{escTxt}}</t></is></c>`;
+    }}).join("");
+    rowXmls.push(`<row r="${{rnum}}">${{cells}}</row>`);
+  }}
+
+  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.###"/></numFmts>
+  <fonts count="9">
+    <font><sz val="10"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF0F172A"/><name val="Consolas"/></font>
+    <font><b/><sz val="10"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF166534"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF92400E"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF991B1B"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF1E40AF"/><name val="Calibri"/></font>
+    <font><sz val="10"/><color rgb="FF475569"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="8">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF0F172A"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDCFCE7"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFEF3C7"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/><bgColor indexed="64"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border><left style="thin"><color rgb="FFCBD5E1"/></left><right style="thin"><color rgb="FFCBD5E1"/></right><top style="thin"><color rgb="FFCBD5E1"/></top><bottom style="thin"><color rgb="FFCBD5E1"/></bottom><diagonal/></border>
+  </borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="12">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"><alignment vertical="top"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment vertical="top"/></xf>
+    <xf numFmtId="3" fontId="3" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="top"/></xf>
+    <xf numFmtId="164" fontId="3" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="top"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="top"/></xf>
+    <xf numFmtId="0" fontId="5" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="top"/></xf>
+    <xf numFmtId="0" fontId="6" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="top"/></xf>
+    <xf numFmtId="0" fontId="7" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="top"/></xf>
+    <xf numFmtId="0" fontId="8" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="top"/></xf>
+  </cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>`;
+
+  const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <dimension ref="${{refRange}}"/>
+  <sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
+  <sheetFormatPr defaultRowHeight="18"/>
+  ${{colsXml}}
+  <sheetData>${{rowXmls.join("")}}</sheetData>
+  ${{hasTable ? '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>' : ""}}
+</worksheet>`;
+
+  const tableXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="TabelaExport" displayName="TabelaExport" ref="${{refRange}}" totalsRowShown="0">
+  <autoFilter ref="${{refRange}}"/>
+  <tableColumns count="${{colCount}}">${{columns.map((c, idx) => `<tableColumn id="${{idx + 1}}" name="${{_xlsxXmlEsc(c.name)}}"/>`).join("")}}</tableColumns>
+  <tableStyleInfo name="TableStyleMedium2" showFirstColumn="0" showLastColumn="0" showRowStripes="1" showColumnStripes="0"/>
+</table>`;
+
+  const ctTable = hasTable ? '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>' : "";
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  ${{ctTable}}
+</Types>`;
+
+  const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`;
+
+  const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="${{safeSheet}}" sheetId="1" r:id="rId1"/></sheets>
+</workbook>`;
+
+  const wbRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`;
+
+  const entries = [
+    ["[Content_Types].xml", contentTypesXml],
+    ["_rels/.rels", relsXml],
+    ["xl/workbook.xml", workbookXml],
+    ["xl/_rels/workbook.xml.rels", wbRelsXml],
+    ["xl/styles.xml", stylesXml],
+    ["xl/worksheets/sheet1.xml", sheetXml],
+  ];
+  if (hasTable) {{
+    const sheetRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/>
+</Relationships>`;
+    entries.push(["xl/worksheets/_rels/sheet1.xml.rels", sheetRelsXml]);
+    entries.push(["xl/tables/table1.xml", tableXml]);
+  }}
+  return _xlsxBuildZip(entries);
+}}
+
+function downloadBlob(blob, filename) {{
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+}}
+
 document.getElementById("exportValBtn").addEventListener("click", () => {{
-  const csvCell = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
-  const rows = [["Status", "Familia", "Item", "Codigo", "Disciplina", "Descricao", "ValidacaoUsuario", "Observacao", "DocsNoEscopo", "DocsOutrosEscopos", "Documentos"]];
+  const cols = [
+    {{ name: "Status", width: 24, kind: "status" }},
+    {{ name: "Familia", width: 22, kind: "text" }},
+    {{ name: "Item", width: 8, kind: "int" }},
+    {{ name: "Codigo", width: 18, kind: "code" }},
+    {{ name: "Disciplina", width: 16, kind: "text" }},
+    {{ name: "Descricao", width: 52, kind: "wrap" }},
+    {{ name: "ValidacaoUsuario", width: 18, kind: "status" }},
+    {{ name: "Observacao", width: 30, kind: "wrap" }},
+    {{ name: "DocsNoEscopo", width: 14, kind: "int" }},
+    {{ name: "DocsOutrosEscopos", width: 16, kind: "int" }},
+    {{ name: "Documentos", width: 54, kind: "wrap" }},
+  ];
+  const rows = [];
   bomMissing.forEach(x => {{
     const v = valMap[x.codigo] || {{}};
     rows.push(["MISSING_FROM_MEMORIAL", "Ausente no Memorial", "", x.codigo, "", `Ocorrencias: ${{x.occurrences}}`, v.status || "", v.note || "", (x.files || []).length, 0, (x.files || []).join("; ")]);
@@ -2254,16 +2541,11 @@ document.getElementById("exportValBtn").addEventListener("click", () => {{
   bomCatalog.forEach(x => {{
     const v = valMap[x.codigo] || {{}};
     const docs = [...(x.scopeDocs || []), ...(x.otherDocs || [])];
-    rows.push([x.status, x.family, x.item, x.codigo, x.disciplina, x.descricao, v.status || "", v.note || "", x.scopeDocCount, x.otherDocCount, docs.join("; ")]);
+    const itemNum = (x.item !== null && x.item !== undefined && x.item !== "" && Number.isFinite(Number(x.item))) ? Number(x.item) : "";
+    rows.push([x.status, x.family, itemNum, x.codigo, x.disciplina, x.descricao, v.status || "", v.note || "", Number(x.scopeDocCount || 0), Number(x.otherDocCount || 0), docs.join("; ")]);
   }});
-  const csvBody = "\\uFEFF" + rows.map(r => r.map(csvCell).join(",")).join("\\r\\n");
-  const blob = new Blob([csvBody], {{type: "text/csv;charset=utf-8;"}});
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `bom_validacao_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  const blob = buildStyledXlsx("Validacao_BOM", cols, rows);
+  downloadBlob(blob, `bom_validacao_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.xlsx`);
 }});
 document.getElementById("kpiBar").addEventListener("click", (e) => {{
   const k = e.target.closest("[data-kpi]");
@@ -2646,27 +2928,36 @@ document.getElementById("qDetailPane").addEventListener("input", (e) => {{
   }}
 }});
 document.getElementById("exportQuantBtn").addEventListener("click", () => {{
-  const csvCell = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
-  const rows = [["ITEM", "AGRUPAMENTO", "COD_ENG", "DESCRICAO", "QTD_TOTAL", "UNIDADE", "NO_MEMORIAL", "STATUS", "VALIDACAO_USUARIO", "OBSERVACAO", "FONTES_QTD", "DETALHAMENTO"]];
+  const cols = [
+    {{ name: "ITEM", width: 8, kind: "int" }},
+    {{ name: "AGRUPAMENTO", width: 24, kind: "text" }},
+    {{ name: "COD_ENG", width: 18, kind: "code" }},
+    {{ name: "DESCRICAO", width: 54, kind: "wrap" }},
+    {{ name: "QTD_TOTAL", width: 14, kind: "dec" }},
+    {{ name: "UNIDADE", width: 10, kind: "text" }},
+    {{ name: "NO_MEMORIAL", width: 13, kind: "status" }},
+    {{ name: "STATUS", width: 26, kind: "status" }},
+    {{ name: "VALIDACAO_USUARIO", width: 16, kind: "status" }},
+    {{ name: "OBSERVACAO", width: 28, kind: "wrap" }},
+    {{ name: "FONTES_QTD", width: 12, kind: "int" }},
+    {{ name: "DETALHAMENTO", width: 58, kind: "wrap" }},
+  ];
+  const rows = [];
   getFilteredQuantRows().forEach(r => {{
     const v = valMap[r.codigo] || {{}};
     const det = (r.sources || []).map(s => `${{s.doc_code || s.rel_path}} ${{s.location}} (${{s.scope}}: ${{s.qty}} ${{s.unit}})`).join(" | ");
+    const itemNum = (r.item !== null && r.item !== undefined && r.item !== "" && Number.isFinite(Number(r.item))) ? Number(r.item) : "";
+    const qtyNum = r.totalQty > 0 ? Number(r.totalQty) : "";
     rows.push([
-      r.item !== null && r.item !== undefined ? r.item : "",
+      itemNum,
       r.agrupamento, r.codigo, r.descricao,
-      r.totalQty > 0 ? r.totalQty : "", r.unit,
+      qtyNum, r.unit,
       r.inMemorial ? "SIM" : "NAO", r.status,
-      v.status || "", v.note || "", r.sourceCount, det,
+      v.status || "", v.note || "", Number(r.sourceCount || 0), det,
     ]);
   }});
-  const csvBody = "\\uFEFF" + rows.map(r => r.map(csvCell).join(",")).join("\\r\\n");
-  const blob = new Blob([csvBody], {{type: "text/csv;charset=utf-8;"}});
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `bom_7002_quantificada_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  const blob = buildStyledXlsx("Lista_Quantificada", cols, rows);
+  downloadBlob(blob, `bom_7002_quantificada_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.xlsx`);
 }});
 
 document.querySelectorAll(".mode-btn").forEach(btn => {{
