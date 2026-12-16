@@ -838,6 +838,10 @@ def aggregate_quantities(
 _CABLE_TAG_SKIP = {
     "SPARE", "RESERVA", "FUTURO", "TBD", "N/A", "NA", "NONE", "TOTAL", "SUBTOTAL", "ITEM", "POWER",
 }
+_INST_CABLE_CELL_RE = re.compile(
+    r"\b(?:CFO|MCE|MCS|MCBP)(?:\([^)]+\))?-[A-Z0-9\-]{2,28}\b",
+    re.IGNORECASE,
+)
 
 
 def _is_valid_cable_tag(raw: str) -> Optional[str]:
@@ -1014,5 +1018,39 @@ def extract_cable_tag_catalog(
                         else (None, last_multi)
                     )
                     _record(_cell("tag_multi"), code_m, _cell("comp_multi"))
+
+        # Also scan all active sheets (e.g. NETWORK, MCC-JB) for explicit instrumentation cable tags
+        for sname, rows in active_sheets:
+            for rnum, vals in rows:
+                row_txt = " | ".join(v for v in vals if v)
+                if not row_txt:
+                    continue
+                for m in _INST_CABLE_CELL_RE.finditer(row_txt):
+                    tag = m.group(0).strip().upper()
+                    if len(tag) < 5:
+                        continue
+                    entry = catalog.setdefault(
+                        tag,
+                        {
+                            "tag": tag,
+                            "totalMeters": 0.0,
+                            "cableCodes": set(),
+                            "cableLists": [],
+                        },
+                    )
+                    loc = f"{sname}!R{rnum}"
+                    if not any(x["doc_code"] == dc and x["location"] == loc for x in entry["cableLists"]):
+                        entry["cableLists"].append(
+                            {
+                                "doc_code": dc,
+                                "rel_path": rp,
+                                "location": loc,
+                                "cableCode": "",
+                                "qty": 0.0,
+                                "unit": "",
+                                "detail": re.sub(r"\s+", " ", row_txt)[:120],
+                                "fileUri": furi,
+                            }
+                        )
 
     return catalog

@@ -51,27 +51,61 @@ def _pick_display_tag(variants: Set[str]) -> str:
 
 
 def _build_doc_title_maps(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Build docTitleMap across ALL files (including non-latest copies) + per-rel_path titles."""
+    """Build docTitleMap across ALL files + Master Document Lists (-LD, including _old) + per-rel_path titles."""
     by_code_best: Dict[str, Tuple[Tuple[int, int, int, int], str]] = {}
     by_rel: Dict[str, str] = {}
+
+    # 1. Load official document descriptions from Master Document Lists (-LD, including is_old=1)
+    ld_titles: Dict[str, str] = {}
+    ld_files = conn.execute(
+        "SELECT sha256, is_latest FROM files "
+        "WHERE ext IN ('.xlsx', '.xlsm') AND (UPPER(COALESCE(doc_code, '')) LIKE '%-LD %' OR UPPER(rel_path) LIKE '%-LD %') "
+        "ORDER BY is_latest DESC, rev_num DESC"
+    ).fetchall()
+    ld_status_skip = {"IFC", "IFA", "IFR", "IFI", "IFD", "IFB", "EMISSAO", "REV", "STATUS", "DESCRIÇÃO", "DESCRICAO", "TITLE", "TÍTULO"}
+    for ldf in ld_files:
+        for ch in conn.execute(
+            "SELECT text FROM chunks WHERE sha256 = ? AND kind = 'xlsx_row'",
+            (ldf["sha256"],),
+        ).fetchall():
+            parts = [p.strip() for p in (ch["text"] or "").split(" | ")]
+            if len(parts) < 2:
+                continue
+            raw_code = parts[0]
+            if not re.search(r"&CR-", raw_code, re.IGNORECASE):
+                continue
+            desc = re.sub(r"\s+", " ", parts[1]).strip()
+            if len(desc) < 5 or desc.upper() in ld_status_skip or re.match(r"^\d+(?:[.,/\-]\d+)*$", desc):
+                continue
+            clean_code = re.sub(r"\s*\((?:PT|EN|ES)\)\s*$", "", raw_code, flags=re.IGNORECASE).strip()
+            nk = _norm_doc_code(clean_code)
+            if nk:
+                ld_titles.setdefault(nk, desc)
+            no_area = re.sub(r"\(\d+\)-?", "", clean_code).strip()
+            nk2 = _norm_doc_code(no_area)
+            if nk2 and nk2 != nk:
+                ld_titles.setdefault(nk2, desc)
 
     rows = conn.execute("SELECT rel_path, doc_code, is_latest FROM files").fetchall()
     for r in rows:
         rp = r["rel_path"]
         dc = r["doc_code"]
-        title = extract_doc_title(rp, dc)
+        ld_t = ld_titles.get(_norm_doc_code(dc)) if dc else None
+        title = ld_t or extract_doc_title(rp, dc)
         by_rel[rp] = title
         if dc and title:
             fname = os.path.basename(rp.replace("\\", "/"))
             has_sep = 1 if " - " in fname else 0
             is_distinct = 1 if _norm_doc_code(title) != _norm_doc_code(dc) else 0
-            score = (has_sep, is_distinct, int(r["is_latest"] or 0), len(title))
+            score = (1 if ld_t else 0, has_sep, is_distinct, int(r["is_latest"] or 0), len(title))
             key = _norm_doc_code(dc)
             prev = by_code_best.get(key)
             if prev is None or score > prev[0]:
                 by_code_best[key] = (score, title)
 
     doc_title_map = {k: v[1] for k, v in by_code_best.items()}
+    for k, v in ld_titles.items():
+        doc_title_map[k] = v
     return doc_title_map, by_rel
 
 
@@ -274,6 +308,7 @@ def build_report_model(
             missing_doc_refs.append(
                 {
                     "docRef": ref_val,
+                    "doc_title": doc_title_map.get(_norm_doc_code(ref_val), ""),
                     "citationCount": len(sorted_cited),
                     "citedIn": sorted_cited,
                     "citedInLinks": [
@@ -618,7 +653,7 @@ def build_report_model(
                 area_sha_map.setdefault(fr["sha256"], []).append((fr["rel_path"], fr["doc_code"] or os.path.basename(fr["rel_path"])))
 
         cable_ev_map: Dict[str, Dict[str, Any]] = {}
-        strict_ctok_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./]{2,24})(?![A-Z0-9\-/])")
+        strict_ctok_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./\(\)]{2,28})(?![A-Z0-9\-/])")
         for sha_batch in _chunked(sorted(area_sha_map.keys())):
             ph = ",".join("?" for _ in sha_batch)
             crows = conn.execute(
@@ -1139,9 +1174,9 @@ def _render_evidence_crops(
     cable_rows = model.get("cableTraces", [])
     sec_target_re = re.compile(r"^(CORTE|VISTA|SE[ÇC][ÃA]O)\s+([A-Z]{1,2})(?:\s*[-–]\s*\2)?$")
     orphan_cable_re = re.compile(
-        r"^(?:CCP\d+(?:-[A-Z0-9]{1,3})?-(?:PE|IE)|PETGEN\d+-\d+|DS-RM\d{3,4}[A-Z]?|C\d{2}-\d{1,2}|(?:UP|LP|CCP|QDSA|DJC|A\dFV)\d{1,2}-\d{1,2}[A-Z]?)$"
+        r"^(?:CCP\d+(?:-[A-Z0-9]{1,3})?-(?:PE|IE)|PETGEN\d+-\d+|DS-RM\d{3,4}[A-Z]?|C\d{2}-\d{1,2}|(?:UP|LP|CCP|QDSA|DJC|A\dFV)\d{1,2}-\d{1,2}[A-Z]?|(?:CFO|CS|CE|MC[A-Z]{0,2}\([^)]+\))-[A-Z0-9\-]{2,28})$"
     )
-    strict_tok_p2d_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./]{2,24})(?![A-Z0-9\-/])")
+    strict_tok_p2d_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./\(\)]{2,28})(?![A-Z0-9\-/])")
     known_tags_upper: Set[str] = set()
     for tr in trace_rows:
         tu = tr["tag"].upper()
@@ -1765,6 +1800,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .plan2d-view.active {{ display: grid; }}
   @media (max-width: 1100px) {{ .bom7002-view.active, .graph-view.active, .plan2d-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
   .p2d-active-pill {{ font-size: 12px; font-weight: 700; color: #0f172a; background: #e0f2fe; border: 1px solid #93c5fd; border-radius: 6px; padding: 4px 9px; white-space: nowrap; }}
+  .p2d-doc-sub {{ font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; display: block; margin-top: 1px; font-weight: 400; }}
   .p2d-viewport {{ flex: 1; position: relative; overflow: hidden; background: #1e293b; cursor: grab; user-select: none; min-height: 360px; }}
   .p2d-viewport.dragging {{ cursor: grabbing; }}
   .p2d-stage {{ position: absolute; left: 0; top: 0; transform-origin: 0 0; line-height: 0; background: #fff; box-shadow: 0 8px 28px rgba(0,0,0,.45); }}
@@ -2362,7 +2398,7 @@ function renderTree() {{
   }}
 
   // 3. Documentos Faltantes (agrupados por disciplina)
-  const visMissDocs = missingRefs.filter(r => matchesQuery([r.docRef, ...(r.citedIn||[])].join(" "), q));
+  const visMissDocs = missingRefs.filter(r => matchesQuery([r.docRef, r.doc_title || "", ...(r.citedIn||[])].join(" "), q));
   shownNodes += visMissDocs.length;
   const missByDisc = new Map();
   visMissDocs.forEach(r => {{
@@ -2373,7 +2409,7 @@ function renderTree() {{
   const missDocsHtml = Array.from(missByDisc.entries()).sort((a, b) => b[1].length - a[1].length).map(([grp, list]) => {{
     const mKey = "miss:grp:" + grp;
     return `<details class="area-node" data-tkey="${{esc(mKey)}}" ${{detOpen(mKey)}}><summary><div class="area-top"><span>${{esc(grp)}}</span><span class="pill-meta">${{list.length}}</span></div></summary><div>` +
-      list.map(r => `<button class="node-btn ${{selected.type==='missing'&&selected.id===r.docRef?'active':''}}" data-type="missing" data-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span><span>${{esc(r.docRef)}}</span><span class="node-sub">${{r.citationCount}} cit.</span></button>`).join("") +
+      list.map(r => `<button class="node-btn ${{selected.type==='missing'&&selected.id===r.docRef?'active':''}}" data-type="missing" data-id="${{esc(r.docRef)}}" title="${{esc(r.doc_title || r.docRef)}}"><span class="dot dot-CRITICAL"></span><span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${{esc(r.docRef)}}</span><span class="node-sub">${{r.doc_title ? esc(r.doc_title.slice(0, 22)) : (r.citationCount + " cit.")}}</span></button>`).join("") +
       `</div></details>`;
   }}).join("");
 
@@ -2638,6 +2674,7 @@ function renderCenter() {{
     cp.innerHTML = `
       <div class="card">
         <h2><code>${{esc(ref.docRef)}}</code><span class="badge b-CRITICAL">FALTANTE</span></h2>
+        ${{ref.doc_title ? `<div style="margin:4px 0 6px"><strong>${{esc(ref.doc_title)}}</strong></div>` : ""}}
         <div class="muted">Citado em ${{byCode.size}} documento(s) único(s) (${{(ref.citedInLinks || []).length}} arquivo(s)), porém nenhum arquivo com este código foi encontrado no índice.</div>
       </div>
       <div class="card">
@@ -3712,7 +3749,7 @@ function buildDocGraph() {{
   missingRefs.forEach(r => {{
     const mid = "missing:" + r.docRef;
     addNode(mid, "missing", r.docRef, {{
-      subtitle: `Citado em ${{r.citationCount || 0}} local(is)`,
+      subtitle: (r.doc_title ? `${{r.doc_title}} · ` : "") + `Citado em ${{r.citationCount || 0}} local(is)`,
       navType: "missing",
       navId: r.docRef,
     }});
@@ -4825,11 +4862,12 @@ function renderPlanTree() {{
       const itemsHtml = list.map(a => {{
         const pgs = a.interactivePages || [];
         const totSpots = pgs.reduce((acc, p) => acc + (p.hotspots || []).length, 0);
+        const hasTitle = a.doc_title && a.doc_title !== a.doc_code;
         if (pgs.length <= 1) {{
           const active = (p2dState.areaRel === a.rel_path && p2dState.pageIdx === 0) ? "active" : "";
-          return `<button type="button" class="node-btn ${{active}}" data-p2d-area="${{esc(a.rel_path)}}" data-p2d-pidx="0" title="${{esc(a.doc_title || a.rel_path)}}">
-            <span class="dot dot-${{a.orphanCount ? "LAYOUT_ONLY" : "OK"}}"></span>
-            <span>${{esc(a.doc_code)}}</span>
+          return `<button type="button" class="node-btn ${{active}}" style="align-items:flex-start" data-p2d-area="${{esc(a.rel_path)}}" data-p2d-pidx="0" title="${{esc(a.doc_title || a.rel_path)}}">
+            <span class="dot dot-${{a.orphanCount ? "LAYOUT_ONLY" : "OK"}}" style="margin-top:4px"></span>
+            <span style="min-width:0;flex:1"><strong>${{esc(a.doc_code)}}</strong>${{hasTitle ? `<span class="p2d-doc-sub">${{esc(a.doc_title)}}</span>` : ""}}</span>
             <span class="node-sub">${{totSpots}} TAGs</span>
           </button>`;
         }}
@@ -4844,7 +4882,7 @@ function renderPlanTree() {{
           </button>`;
         }}).join("");
         return `<details class="area-node" data-p2d-tkey="${{esc(aKey)}}" ${{isAreaOpen ? "open" : ""}}>
-          <summary title="${{esc(a.doc_title || a.rel_path)}}"><div class="area-top"><span>${{esc(a.doc_code)}}</span><span class="pill-meta">${{pgs.length}} fls · ${{totSpots}}</span></div></summary>
+          <summary title="${{esc(a.doc_title || a.rel_path)}}"><div style="min-width:0;flex:1"><div class="area-top"><span><strong>${{esc(a.doc_code)}}</strong></span><span class="pill-meta">${{pgs.length}} fls · ${{totSpots}}</span></div>${{hasTitle ? `<span class="p2d-doc-sub">${{esc(a.doc_title)}}</span>` : ""}}</div></summary>
           <div>${{subBtns}}</div>
         </details>`;
       }}).join("");

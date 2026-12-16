@@ -1586,6 +1586,75 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertIsNotNone(orp_p1)
             self.assertEqual(orp_p1["status"], "ORPHAN_CABLE")
 
+    def test_ld_1302_doc_titles_and_inst_cables_on_2d_plan(self) -> None:
+        """_old LD 1302 populates doc_title on areas & missing refs; CFO/MCS inst cables link as CABLE, CFO-P2-A2 as ORPHAN_CABLE."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "ld_inst_proj"
+            # Put LD 1302 inside _old so is_old=1 is tested explicitly
+            _make_xlsx(
+                proj_dir / "_old" / "Listas_Obsoletos" / "&CR-A-LD 1302 (PT)_2.0.xlsx",
+                {
+                    "LD": [
+                        ["DOC", "DESCRICAO", "STATUS"],
+                        ["&CR-J-ZC 8001 (PT)", "AREA 510 - ELETROCENTRO INSTRUMENTACAO", "IFC"],
+                        ["&CR-(510)-L-ZL 1001 (PT)", "AREA 510 - ISOMETRICOS DE TUBULACAO", "IFC"],
+                    ]
+                },
+            )
+            # Instrumentation LC with NETWORK and MCC-JB tabs
+            _make_xlsx(
+                proj_dir / "05. INSTRUMENTACAO" / "&CR-J-LC 8003_Rev.0.xlsx",
+                {
+                    "NETWORK": [
+                        ["FROM", "TO", "CABLE"],
+                        ["RM-2600", "ES-8307", "CFO-RM2600-ES8307"],
+                    ],
+                    "MCC-JB": [
+                        ["FROM", "TO", "CABLE"],
+                        ["LO", "PJ-03", "MCS(16P)-LO-PJ-03"],
+                    ],
+                },
+            )
+            pdf_path = proj_dir / "05. INSTRUMENTACAO" / "&CR-J-ZC 8001_Rev.0.pdf"
+            _make_pdf(
+                pdf_path,
+                ["Ref &CR-L-ZL 1001"],
+                annots_page1=["CFO-RM2600-ES8307", "MCS(16P)-LO-PJ-03", "CFO-P2-A2"],
+            )
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope=None,
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            area = next(a for a in model["areasSummary"] if a["doc_code"] == "&CR-J-ZC 8001")
+            self.assertEqual(area["doc_title"], "AREA 510 - ELETROCENTRO INSTRUMENTACAO")
+
+            miss = next(r for r in model["inventory"]["missingDocRefs"] if r["docRef"] == "&CR-L-ZL 1001")
+            self.assertEqual(miss["doc_title"], "AREA 510 - ISOMETRICOS DE TUBULACAO")
+
+            spots = {h["tag"]: h for h in area["interactivePages"][0]["hotspots"]}
+            self.assertIn("CFO-RM2600-ES8307", spots)
+            self.assertEqual(spots["CFO-RM2600-ES8307"]["kind"], "cable")
+            self.assertIn("MCS(16P)-LO-PJ-03", spots)
+            self.assertEqual(spots["MCS(16P)-LO-PJ-03"]["kind"], "cable")
+            self.assertIn("CFO-P2-A2", spots)
+            self.assertEqual(spots["CFO-P2-A2"]["kind"], "orphan_cable")
+
 
 if __name__ == "__main__":
     unittest.main()
