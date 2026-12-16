@@ -1353,8 +1353,17 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertTrue(ev.get("bbox"))
 
             html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
-            for needle in ("lbPulseBox", "lbModeSheet", "lbPulseRing", "Na folha", "highlight_page"):
+            for needle in ("lbPulseBox", "lbModeSheet", "lbPulseRing", "Na folha", "highlight_page", 'data-mode="plan2d"', "plan2dView", "p2dHotspots", "p2dViewport"):
                 self.assertIn(needle, html_text)
+            # Verify interactivePages + clickable TAG hotspots on areasSummary
+            ip_areas = [a for a in model["areasSummary"] if a.get("interactivePages")]
+            self.assertGreaterEqual(len(ip_areas), 1)
+            first_pg = ip_areas[0]["interactivePages"][0]
+            self.assertTrue(first_pg["pageRelPath"].startswith("crops/pages/"))
+            self.assertGreaterEqual(len(first_pg["hotspots"]), 1)
+            hs = first_pg["hotspots"][0]
+            self.assertEqual(hs["tag"], "ET-8305")
+            self.assertTrue(all(0.0 <= v <= 1.0 for v in hs["normBbox"]))
 
             # Verify dynamic in-memory PDF highlight in server.py without touching disk file
             srv = create_report_server(str(rep_dir), "report.html", str(proj_dir), port=0)

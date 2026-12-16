@@ -932,9 +932,6 @@ def _render_evidence_crops(
     for _, tag, page, bbox, ev_copy in candidates:
         _queue_job(tag, ev_copy["_abs"], page, bbox)
 
-    if not unique_jobs:
-        return []
-
     crops_dir = os.path.join(out_dir, "crops")
     pages_dir = os.path.join(crops_dir, "pages")
     os.makedirs(long_path(crops_dir), exist_ok=True)
@@ -943,6 +940,42 @@ def _render_evidence_crops(
     crop_extra: Dict[str, Dict[str, Any]] = {}
     page_counter = 0
     written_files: List[str] = []
+
+    area_pdf_set: Set[str] = set()
+    for a in model.get("areasSummary", []):
+        arp = a.get("rel_path", "")
+        if arp.lower().endswith(".pdf"):
+            area_pdf_set.add(strip_long_path(os.path.abspath(os.path.join(proj_dir, arp))))
+
+    def _ensure_page_png(doc_obj: Any, abs_pdf_path: str, page_num_1: int, target_max_dim: float) -> Optional[str]:
+        nonlocal page_counter
+        pk = (abs_pdf_path, page_num_1)
+        if pk in rendered_pages:
+            return rendered_pages[pk]
+        p_idx = page_num_1 - 1
+        if p_idx < 0 or p_idx >= len(doc_obj):
+            return None
+        pg = doc_obj[p_idx]
+        page_counter += 1
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(abs_pdf_path).stem)[:28]
+        rel_pg = f"crops/pages/{page_counter}_{stem}_p{page_num_1}.png"
+        os.makedirs(long_path(pages_dir), exist_ok=True)
+        max_dim = max(pg.rect.width, pg.rect.height)
+        scale = min(2.0, max(0.5, target_max_dim / max_dim)) if max_dim > 0 else 1.0
+        p_pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=True, alpha=False)
+        if p_pix.n == 3 and p_pix.width > 0 and p_pix.height > 0:
+            p_pix = pymupdf.Pixmap(
+                pymupdf.csRGB,
+                p_pix.width,
+                p_pix.height,
+                p_pix.samples.translate(_CAD_CONTRAST_LUT),
+                False,
+            )
+        out_pg_png = os.path.join(out_dir, rel_pg)
+        p_pix.save(long_path(out_pg_png))
+        rendered_pages[pk] = rel_pg
+        written_files.append(strip_long_path(os.path.abspath(out_pg_png)))
+        return rel_pg
 
     for abs_pdf, pdf_jobs in jobs_by_pdf.items():
         if not os.path.exists(long_path(abs_pdf)):
@@ -979,42 +1012,94 @@ def _render_evidence_crops(
                 rendered_rel_paths.add(rel_crop)
                 written_files.append(strip_long_path(os.path.abspath(out_png)))
 
-                # Render full-page overview PNG once per unique (abs_pdf, page_num)
-                page_key = (abs_pdf, page_num)
-                if page_key not in rendered_pages:
-                    page_counter += 1
-                    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(abs_pdf).stem)[:28]
-                    rel_page = f"crops/pages/{page_counter}_{stem}_p{page_num}.png"
-                    os.makedirs(long_path(pages_dir), exist_ok=True)
-                    max_dim = max(page.rect.width, page.rect.height)
-                    scale = min(2.0, max(0.5, 1800.0 / max_dim)) if max_dim > 0 else 1.0
-                    p_pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=True, alpha=False)
-                    if p_pix.n == 3 and p_pix.width > 0 and p_pix.height > 0:
-                        p_pix = pymupdf.Pixmap(
-                            pymupdf.csRGB,
-                            p_pix.width,
-                            p_pix.height,
-                            p_pix.samples.translate(_CAD_CONTRAST_LUT),
-                            False,
-                        )
-                    out_page_png = os.path.join(out_dir, rel_page)
-                    p_pix.save(long_path(out_page_png))
-                    rendered_pages[page_key] = rel_page
-                    written_files.append(strip_long_path(os.path.abspath(out_page_png)))
-
-                pw = page.rect.width or 1.0
-                ph = page.rect.height or 1.0
-                nx0 = max(0.0, min(1.0, (rect.x0 - page.rect.x0) / pw))
-                ny0 = max(0.0, min(1.0, (rect.y0 - page.rect.y0) / ph))
-                nx1 = max(0.0, min(1.0, (rect.x1 - page.rect.x0) / pw))
-                ny1 = max(0.0, min(1.0, (rect.y1 - page.rect.y0) / ph))
-                crop_extra[rel_crop] = {
-                    "pageRelPath": rendered_pages[page_key],
-                    "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
-                    "bbox": bbox_str,
-                }
+                clean_abs = strip_long_path(os.path.abspath(abs_pdf))
+                rel_page = _ensure_page_png(doc, clean_abs, page_num, 2200.0 if clean_abs in area_pdf_set else 1800.0)
+                if rel_page:
+                    pw = page.rect.width or 1.0
+                    ph = page.rect.height or 1.0
+                    nx0 = max(0.0, min(1.0, (rect.x0 - page.rect.x0) / pw))
+                    ny0 = max(0.0, min(1.0, (rect.y0 - page.rect.y0) / ph))
+                    nx1 = max(0.0, min(1.0, (rect.x1 - page.rect.x0) / pw))
+                    ny1 = max(0.0, min(1.0, (rect.y1 - page.rect.y0) / ph))
+                    crop_extra[rel_crop] = {
+                        "pageRelPath": rel_page,
+                        "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
+                        "bbox": bbox_str,
+                    }
         finally:
             doc.close()
+
+    # Build interactivePages + ALL clickable TAG hotspots for every PDF in areasSummary (Planta 2D)
+    trace_rows = model.get("traceMatrix", [])
+    for area in model.get("areasSummary", []):
+        arp = area.get("rel_path", "")
+        if not arp.lower().endswith(".pdf"):
+            continue
+        abs_pdf = strip_long_path(os.path.abspath(os.path.join(proj_dir, arp)))
+        if not os.path.exists(long_path(abs_pdf)):
+            continue
+        adc = area.get("doc_code") or ""
+        ev_by_page: Dict[int, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
+        for row in trace_rows:
+            for ev in row.get("evidences", []):
+                ev_rp = ev.get("rel_path", "")
+                ev_dc = ev.get("doc_code") or ""
+                if ev_rp == arp or (adc and ev_dc == adc):
+                    pg = ev.get("page")
+                    bb = ev.get("bbox")
+                    if pg and bb:
+                        ev_by_page.setdefault(int(pg), []).append((row, ev))
+        pages_needed = sorted(ev_by_page.keys()) if ev_by_page else [1]
+        interactive_pages: List[Dict[str, Any]] = []
+        doc = pymupdf.open(long_path(abs_pdf))
+        try:
+            for pno in pages_needed:
+                if pno < 1 or pno > len(doc):
+                    continue
+                rel_pg = _ensure_page_png(doc, abs_pdf, pno, 2200.0)
+                if not rel_pg:
+                    continue
+                page = doc[pno - 1]
+                pw = page.rect.width or 1.0
+                ph = page.rect.height or 1.0
+                hotspots: List[Dict[str, Any]] = []
+                seen_spots: Set[Tuple[str, float, float]] = set()
+                for row, ev in ev_by_page.get(pno, []):
+                    try:
+                        coords = [float(x) for x in str(ev["bbox"]).split(",")]
+                        if len(coords) != 4:
+                            continue
+                    except ValueError:
+                        continue
+                    rect = pymupdf.Rect(*coords)
+                    if page.rotation != 0:
+                        rect = rect * page.rotation_matrix
+                    nx0 = max(0.0, min(1.0, (rect.x0 - page.rect.x0) / pw))
+                    ny0 = max(0.0, min(1.0, (rect.y0 - page.rect.y0) / ph))
+                    nx1 = max(0.0, min(1.0, (rect.x1 - page.rect.x0) / pw))
+                    ny1 = max(0.0, min(1.0, (rect.y1 - page.rect.y0) / ph))
+                    if nx1 <= nx0 or ny1 <= ny0:
+                        continue
+                    dedup_k = (row["tag"], round((nx0 + nx1) / 2.0, 3), round((ny0 + ny1) / 2.0, 3))
+                    if dedup_k in seen_spots:
+                        continue
+                    seen_spots.add(dedup_k)
+                    hotspots.append({
+                        "tag": row["tag"],
+                        "status": row.get("status", "OK"),
+                        "meaning": row.get("meaning", ""),
+                        "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
+                        "bbox": ev["bbox"],
+                    })
+                interactive_pages.append({
+                    "page": pno,
+                    "pageRelPath": rel_pg,
+                    "hotspots": hotspots,
+                })
+        finally:
+            doc.close()
+        if interactive_pages:
+            area["interactivePages"] = interactive_pages
 
     # Attach cropRelPath + pageRelPath + normBbox to all matching evidences in traceMatrix and crops on quantifiedBom
     for row in model.get("traceMatrix", []):
@@ -1421,7 +1506,30 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .bom7002-view.active {{ display: grid; }}
   .graph-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 380px; min-height: 0; }}
   .graph-view.active {{ display: grid; }}
-  @media (max-width: 1100px) {{ .bom7002-view.active, .graph-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
+  .plan2d-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 400px; min-height: 0; }}
+  .plan2d-view.active {{ display: grid; }}
+  @media (max-width: 1100px) {{ .bom7002-view.active, .graph-view.active, .plan2d-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
+  .p2d-select {{ max-width: 300px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; font-weight: 600; background: #fff; color: var(--text); }}
+  .p2d-pages {{ display: inline-flex; gap: 4px; align-items: center; }}
+  .p2d-viewport {{ flex: 1; position: relative; overflow: hidden; background: #1e293b; cursor: grab; user-select: none; min-height: 360px; }}
+  .p2d-viewport.dragging {{ cursor: grabbing; }}
+  .p2d-stage {{ position: absolute; left: 0; top: 0; transform-origin: 0 0; line-height: 0; background: #fff; box-shadow: 0 8px 28px rgba(0,0,0,.45); }}
+  .p2d-stage img {{ display: block; max-width: none; pointer-events: none; user-select: none; }}
+  .p2d-hotspots {{ position: absolute; inset: 0; pointer-events: none; }}
+  .p2d-hotspots.hide-boxes .p2d-spot:not(.selected):not(.match) {{ opacity: 0; border-color: transparent; background: transparent; }}
+  .p2d-spot {{ position: absolute; pointer-events: auto; box-sizing: border-box; border: 2px solid #16a34a; background: rgba(22, 163, 74, 0.14); border-radius: 3px; cursor: pointer; min-width: 18px; min-height: 16px; transform: translate(-50%, -50%); transition: box-shadow 0.12s, background 0.12s; }}
+  .p2d-spot:hover {{ z-index: 6; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.45); }}
+  .p2d-spot.st-OK {{ border-color: #16a34a; background: rgba(22, 163, 74, 0.14); }}
+  .p2d-spot.st-LAYOUT_ONLY {{ border-color: #ea580c; background: rgba(234, 88, 12, 0.18); }}
+  .p2d-spot.st-LIST_ONLY {{ border-color: #2563eb; background: rgba(37, 99, 235, 0.14); }}
+  .p2d-spot.st-SINGLE_DOC {{ border-color: #64748b; background: rgba(100, 116, 139, 0.14); }}
+  .p2d-spot.match {{ z-index: 8; border-color: #f59e0b; background: rgba(245, 158, 11, 0.28); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.55); }}
+  .p2d-spot.selected {{ z-index: 10; border: 3px solid #dc2626; background: rgba(254, 240, 138, 0.34); box-shadow: 0 0 0 5px rgba(220, 38, 38, 0.45); animation: p2dSelPulse 2.2s ease-in-out infinite; }}
+  .p2d-label {{ position: absolute; left: 50%; bottom: calc(100% + 4px); transform: translateX(-50%); background: #0f172a; color: #fff; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 6px rgba(0,0,0,.35); }}
+  @keyframes p2dSelPulse {{
+    0%, 100% {{ box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.55); }}
+    50% {{ box-shadow: 0 0 0 9px rgba(220, 38, 38, 0.18); }}
+  }}
   .g-stage {{ flex: 1; position: relative; min-height: 360px; background: #f8fafc; overflow: hidden; }}
   .g-stage canvas {{ width: 100%; height: 100%; display: block; cursor: grab; }}
   .g-stage canvas.dragging {{ cursor: grabbing; }}
@@ -1502,6 +1610,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
     <button class="mode-btn active" data-mode="explorer">🌳 Explorador por Área</button>
     <button class="mode-btn" data-mode="bom7002">📋 Lista de Materiais (7002 + Quantidades)</button>
     <button class="mode-btn" data-mode="graph">🕸️ Grafo de Links</button>
+    <button class="mode-btn" data-mode="plan2d">🗺️ Planta 2D</button>
   </div>
   <div class="kpis" id="kpiBar"></div>
   <button class="kpi-btn" id="valProgressPill" title="Itens do Memorial validados manualmente"><span>Validados</span><strong id="valCount">0</strong></button>
@@ -1574,6 +1683,41 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   <aside class="pane">
     <div class="pane-head"><strong id="gDetailTitle">Inspetor do Grafo</strong></div>
     <div class="pane-body" id="gDetailPane"><div class="empty">Clique em qualquer nó do grafo para ver conexões e abrir no Explorador. Duplo clique foca a vizinhança (1-hop).</div></div>
+  </aside>
+</div>
+<div class="plan2d-view" id="plan2dView">
+  <section class="pane">
+    <div class="q-toolbar">
+      <select class="p2d-select" id="p2dAreaSelect" title="Selecionar planta"></select>
+      <div class="p2d-pages" id="p2dPages"></div>
+      <input type="search" id="p2dSearch" placeholder="Localizar TAG na planta..." style="flex:1;min-width:150px;">
+      <button type="button" class="q-pill active" data-p2dfilter="all">Todos</button>
+      <button type="button" class="q-pill" data-p2dfilter="OK">OK</button>
+      <button type="button" class="q-pill" data-p2dfilter="orphan">Órfãos</button>
+      <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);cursor:pointer"><input type="checkbox" id="p2dShowBoxes" checked> Mostrar caixas</label>
+      <button type="button" class="crumb-back" id="p2dZoomOut" title="Reduzir zoom">−</button>
+      <button type="button" class="crumb-back" id="p2dZoomFit" title="Ajustar planta na tela">Ajustar</button>
+      <button type="button" class="crumb-back" id="p2dZoomIn" title="Ampliar zoom">+</button>
+      <span id="p2dZoomPct" class="muted" style="font-size:11.5px;min-width:38px;text-align:right">100%</span>
+    </div>
+    <div class="p2d-viewport" id="p2dViewport">
+      <div class="p2d-stage" id="p2dStage">
+        <img id="p2dImg" draggable="false" alt="Planta 2D">
+        <div class="p2d-hotspots" id="p2dHotspots"></div>
+      </div>
+    </div>
+    <div class="g-legend">
+      <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#16a34a"></span>OK</span>
+      <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#ea580c"></span>Órfão / Layout-Only</span>
+      <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#2563eb"></span>List-Only</span>
+      <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#f59e0b"></span>Busca</span>
+      <span class="g-stats" id="p2dStats"></span>
+    </div>
+  </section>
+  <div class="pane-splitter" id="planSplitter" title="Arraste para redimensionar"></div>
+  <aside class="pane">
+    <div class="pane-head"><strong id="p2dDetailTitle">Inspetor da Planta 2D</strong></div>
+    <div class="pane-body" id="p2dDetailPane"><div class="empty">Clique em qualquer TAG destacado na planta 2D para ver toda a documentação, cabos, materiais e recortes.</div></div>
   </aside>
 </div>
 <div class="toast" id="toast"></div>
@@ -2049,9 +2193,11 @@ function renderCenter() {{
       ? `<div class="muted" style="margin-top:4px">Presente em múltiplas plantas: ${{t.overlapLayouts.map(x => `<code>${{esc(x)}}</code>`).join(" ")}}</div>` : "";
     const flowCard = (lbl, items) => `<div class="flow-box"><div class="fl-lbl">${{lbl}}</div><div>${{items && items.length ? items.map(x => `<code>${{esc(x)}}</code>`).join("<br>") : '<span class="muted">—</span>'}}</div></div>`;
     const evs = t.evidences || [];
+    const tagPlanLoc = findTagInPlan2d(t.tag);
+    const plan2dBtn = tagPlanLoc ? `<button type="button" class="crumb-back" data-open-plan2d="${{esc(tagPlanLoc.areaRel)}}" data-p2d-page="${{esc(tagPlanLoc.page)}}" data-p2d-tag="${{esc(t.tag)}}">🗺️ Ver na Planta 2D</button>` : "";
     cp.innerHTML = `
       <div class="card">
-        <h2><span>${{esc(t.tag)}}</span><span class="badge b-${{esc(t.status)}}">${{esc(t.status)}}</span>${{overlapBadge}}</h2>
+        <h2><span>${{esc(t.tag)}}</span><span class="badge b-${{esc(t.status)}}">${{esc(t.status)}}</span>${{overlapBadge}}${{plan2dBtn}}</h2>
         <div><strong>${{esc(t.meaning)}}</strong> · ${{t.docCount}} documento(s) único(s)</div>
         ${{aliasesHtml}}
         ${{overlapNote}}
@@ -2099,9 +2245,10 @@ function renderCenter() {{
     if (!a) return;
     ct.textContent = `Área / Planta · ${{a.doc_code}}`;
     const citedMissing = missingRefs.filter(r => (r.citedIn || []).includes(a.rel_path));
+    const areaPlanBtn = (a.interactivePages && a.interactivePages.length) ? `<button type="button" class="crumb-back" data-open-plan2d="${{esc(a.rel_path)}}" data-p2d-page="${{esc(a.interactivePages[0].page)}}" data-p2d-tag="">🗺️ Ver na Planta 2D</button>` : "";
     cp.innerHTML = `
       <div class="card">
-        <h2><span>${{esc(a.doc_code)}}</span>${{openBtn(a.rel_path, a.fileUri, resolveAbsPath(a), "Abrir planta", "btn-link", 1, getExt(a.rel_path || a.fileUri) === ".pdf")}}</h2>
+        <h2><span>${{esc(a.doc_code)}}</span>${{areaPlanBtn}}${{openBtn(a.rel_path, a.fileUri, resolveAbsPath(a), "Abrir planta", "btn-link", 1, getExt(a.rel_path || a.fileUri) === ".pdf")}}</h2>
         <div><strong>${{esc(a.doc_title)}}</strong></div>
         <div class="muted">${{esc(a.rel_path)}} · ${{a.tagCount}} TAGs (${{a.okCount}} OK, ${{a.orphanCount}} órfãos)</div>
       </div>
@@ -2314,6 +2461,11 @@ document.getElementById("treeContainer").addEventListener("click", (e) => {{
   if (areaSum) {{ selectNode("area", areaSum.dataset.selectArea); }}
 }});
 document.getElementById("centerPane").addEventListener("click", (e) => {{
+  const p2dJump = e.target.closest("[data-open-plan2d]");
+  if (p2dJump) {{
+    openInPlan2d(p2dJump.dataset.openPlan2d, Number(p2dJump.dataset.p2dPage || 1), p2dJump.dataset.p2dTag || "");
+    return;
+  }}
   const chip = e.target.closest("[data-type][data-id]");
   if (chip) {{ selectNode(chip.dataset.type, chip.dataset.id); return; }}
   const vbtn = e.target.closest("[data-val-set]");
@@ -3110,9 +3262,11 @@ document.querySelectorAll(".mode-btn").forEach(btn => {{
     document.querySelectorAll(".mode-btn").forEach(b => b.classList.toggle("active", b === btn));
     const isBom = mode === "bom7002";
     const isGraph = mode === "graph";
-    document.getElementById("explorerView").style.display = (!isBom && !isGraph) ? "grid" : "none";
+    const isPlan = mode === "plan2d";
+    document.getElementById("explorerView").style.display = (!isBom && !isGraph && !isPlan) ? "grid" : "none";
     document.getElementById("bom7002View").classList.toggle("active", isBom);
     document.getElementById("graphView").classList.toggle("active", isGraph);
+    document.getElementById("plan2dView").classList.toggle("active", isPlan);
     if (isBom) {{
       renderQuantTable();
       if (!qSelectedCode) {{
@@ -3123,6 +3277,10 @@ document.querySelectorAll(".mode-btn").forEach(btn => {{
     if (isGraph) {{
       ensureGraphInit();
       requestAnimationFrame(() => {{ resizeGraphCanvas(); fitGraphView(); drawGraph(); }});
+    }}
+    if (isPlan) {{
+      ensurePlan2dInit();
+      requestAnimationFrame(() => {{ if (!p2dState.selectedTag) fitPlanView(); else applyPlanTransform(); }});
     }}
   }});
 }});
@@ -4041,8 +4199,459 @@ document.addEventListener("click", (e) => {{
   }}
 }});
 
+// ---- Interactive 2D Navigable Plan Viewer (Mini-Navisworks 2D) ----
+const p2dAreas = areas.filter(a => Array.isArray(a.interactivePages) && a.interactivePages.length > 0);
+const p2dState = {{
+  inited: false,
+  areaRel: null,
+  pageIdx: 0,
+  selectedTag: null,
+  selectedSpotIdx: -1,
+  filter: "all",
+  search: "",
+  showBoxes: true,
+  tx: 0,
+  ty: 0,
+  scale: 1,
+  panning: false,
+  dragDist: 0,
+  lastPtr: {{ x: 0, y: 0 }},
+}};
+
+function findTagInPlan2d(tag) {{
+  for (const a of p2dAreas) {{
+    for (const pg of a.interactivePages) {{
+      if ((pg.hotspots || []).some(h => h.tag === tag)) {{
+        return {{ areaRel: a.rel_path, page: pg.page }};
+      }}
+    }}
+  }}
+  return null;
+}}
+
+function _curPlanArea() {{
+  return p2dAreas.find(a => a.rel_path === p2dState.areaRel) || p2dAreas[0] || null;
+}}
+function _curPlanPage() {{
+  const a = _curPlanArea();
+  if (!a || !a.interactivePages || !a.interactivePages.length) return null;
+  return a.interactivePages[p2dState.pageIdx] || a.interactivePages[0];
+}}
+
+function applyPlanTransform() {{
+  const st = document.getElementById("p2dStage");
+  if (!st) return;
+  st.style.transform = `translate(${{p2dState.tx}}px, ${{p2dState.ty}}px) scale(${{p2dState.scale}})`;
+  const pct = document.getElementById("p2dZoomPct");
+  if (pct) pct.textContent = Math.round(p2dState.scale * 100) + "%";
+}}
+
+function fitPlanView() {{
+  const vp = document.getElementById("p2dViewport");
+  const img = document.getElementById("p2dImg");
+  if (!vp || !img || !img.naturalWidth || !img.naturalHeight) return;
+  const vw = Math.max(300, vp.clientWidth - 24);
+  const vh = Math.max(260, vp.clientHeight - 24);
+  const sc = Math.max(0.2, Math.min(2.0, Math.min(vw / img.naturalWidth, vh / img.naturalHeight)));
+  p2dState.scale = sc;
+  p2dState.tx = Math.round((vp.clientWidth - img.naturalWidth * sc) / 2);
+  p2dState.ty = Math.round((vp.clientHeight - img.naturalHeight * sc) / 2);
+  applyPlanTransform();
+}}
+
+function focusPlanSpot(spot, zoomLevel = 2.0) {{
+  const vp = document.getElementById("p2dViewport");
+  const img = document.getElementById("p2dImg");
+  if (!vp || !img || !img.naturalWidth || !spot || !spot.normBbox) return;
+  const [nx0, ny0, nx1, ny1] = spot.normBbox;
+  const cx = ((nx0 + nx1) / 2) * img.naturalWidth;
+  const cy = ((ny0 + ny1) / 2) * img.naturalHeight;
+  const fitScale = Math.min(vp.clientWidth / img.naturalWidth, vp.clientHeight / img.naturalHeight);
+  p2dState.scale = Math.max(0.35, Math.min(6.0, Math.max(p2dState.scale, fitScale * zoomLevel)));
+  p2dState.tx = Math.round(vp.clientWidth / 2 - cx * p2dState.scale);
+  p2dState.ty = Math.round(vp.clientHeight / 2 - cy * p2dState.scale);
+  applyPlanTransform();
+}}
+
+function renderPlanHotspots() {{
+  const box = document.getElementById("p2dHotspots");
+  const stEl = document.getElementById("p2dStats");
+  const pg = _curPlanPage();
+  if (!box) return;
+  box.classList.toggle("hide-boxes", !p2dState.showBoxes);
+  if (!pg) {{
+    box.innerHTML = "";
+    if (stEl) stEl.textContent = "Sem plantas 2D interativas (execute com --with-crops)";
+    return;
+  }}
+  const q = p2dState.search.trim();
+  const spots = pg.hotspots || [];
+  let visible = 0;
+  let html = "";
+  spots.forEach((h, idx) => {{
+    if (p2dState.filter === "OK" && h.status !== "OK") return;
+    if (p2dState.filter === "orphan" && h.status === "OK") return;
+    visible++;
+    const [nx0, ny0, nx1, ny1] = h.normBbox;
+    const cx = ((nx0 + nx1) / 2) * 100;
+    const cy = ((ny0 + ny1) / 2) * 100;
+    const nw = Math.max(1.0, (nx1 - nx0) * 100 + 0.5);
+    const nh = Math.max(1.0, (ny1 - ny0) * 100 + 0.5);
+    const isSel = (p2dState.selectedTag === h.tag) && (p2dState.selectedSpotIdx === idx || p2dState.selectedSpotIdx < 0);
+    const isMatch = q && matchesQuery(`${{h.tag}} ${{h.meaning || ""}}`, q);
+    const cls = `p2d-spot st-${{esc(h.status || "OK")}}${{isSel ? " selected" : ""}}${{isMatch ? " match" : ""}}`;
+    const lbl = isSel ? `<span class="p2d-label">${{esc(h.tag)}}</span>` : "";
+    html += `<div class="${{cls}}" data-p2d-idx="${{idx}}" data-p2d-tag="${{esc(h.tag)}}" title="${{esc(h.tag + (h.meaning ? ' · ' + h.meaning : ''))}}" style="left:${{cx}}%;top:${{cy}}%;width:${{nw}}%;height:${{nh}}%">${{lbl}}</div>`;
+  }});
+  box.innerHTML = html;
+  if (stEl) stEl.textContent = `${{visible}} / ${{spots.length}} TAGs clicáveis nesta folha`;
+}}
+
+function renderPlanDetail() {{
+  const titleEl = document.getElementById("p2dDetailTitle");
+  const pane = document.getElementById("p2dDetailPane");
+  if (!pane) return;
+  const a = _curPlanArea();
+  const pg = _curPlanPage();
+  if (!a || !pg) {{
+    if (titleEl) titleEl.textContent = "Inspetor da Planta 2D";
+    pane.innerHTML = '<div class="empty">Nenhuma planta 2D interativa disponível. Execute com <code>--with-crops</code>.</div>';
+    return;
+  }}
+
+  if (p2dState.selectedTag) {{
+    const t = traceByTag.get(p2dState.selectedTag);
+    const spot = (pg.hotspots || []).find((h, i) => h.tag === p2dState.selectedTag && (p2dState.selectedSpotIdx < 0 || i === p2dState.selectedSpotIdx))
+      || (pg.hotspots || []).find(h => h.tag === p2dState.selectedTag);
+    if (!t) {{ p2dState.selectedTag = null; renderPlanDetail(); return; }}
+    if (titleEl) titleEl.textContent = `Planta 2D · ${{t.tag}}`;
+
+    const pdfHref = pdfPageUrl(a.rel_path, a.fileUri, pg.page, (spot && spot.bbox) || "");
+    const overlapBadge = (t.overlapLayouts && t.overlapLayouts.length > 1)
+      ? `<span class="badge b-MEDIUM">Sobreposição: ${{t.overlapLayouts.length}} plantas</span>` : "";
+    const flowCard = (lbl, items) => `<div class="flow-box"><div class="fl-lbl">${{lbl}}</div><div>${{items && items.length ? items.map(x => `<code>${{esc(x)}}</code>`).join("<br>") : '<span class="muted">—</span>'}}</div></div>`;
+    const evs = t.evidences || [];
+    const tagDocSet = new Set([...(t.areas || []), ...(t.cableLists || []), ...(t.typicals || [])]);
+    const relBom = quantifiedBom.filter(q => (q.totalQty > 0) && (q.sources || []).some(s => tagDocSet.has(s.doc_code))).slice(0, 15);
+    const crops = evs.filter(e => e.cropRelPath);
+
+    pane.innerHTML = `
+      <div class="card">
+        <h2><span>${{esc(t.tag)}}</span><span class="badge b-${{esc(t.status)}}">${{esc(t.status)}}</span>${{overlapBadge}}</h2>
+        <div><strong>${{esc(t.meaning)}}</strong> · ${{t.docCount}} documento(s) único(s)</div>
+        <div style="margin-top:9px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          ${{pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg.page)}})</a>` : ""}}
+          <button type="button" class="crumb-back" data-p2d-jump="explorer" data-p2d-id="${{esc(t.tag)}}">Ver no Explorador</button>
+          <button type="button" class="crumb-back" data-p2d-jump="graph" data-p2d-id="${{esc("tag:" + t.tag)}}">Ver no Grafo</button>
+          <button type="button" class="crumb-back" data-p2d-clear="1">← Planta</button>
+        </div>
+        <div class="flow" style="margin-top:10px">
+          ${{flowCard("Planta / Área", t.areas)}}
+          ${{flowCard("Lista de Cabos", t.cableLists)}}
+          ${{flowCard("Típicos", t.typicals)}}
+          ${{flowCard("Outros Docs", t.otherDocs)}}
+        </div>
+      </div>
+      <div class="card">
+        <h3>Documentação &amp; Evidências (${{evs.length}})</h3>
+        ${{evs.length ? evs.map(ev => {{
+          const isPdf = getExt(ev.rel_path || ev.fileUri) === ".pdf";
+          const evBtn = isPdf
+            ? `<a class="btn-link" href="${{esc(pdfPageUrl(ev.rel_path, ev.fileUri, ev.page || 1, ev.bbox || ""))}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(ev.page || 1)}})</a>`
+            : openBtn(ev.rel_path, ev.fileUri, resolveAbsPath(ev), "Abrir original");
+          return `<div class="ev-item"><div class="ev-head"><div><strong>${{esc(ev.doc_code || ev.rel_path)}}</strong> · <span class="muted">${{esc(ev.location)}}</span></div>${{evBtn}}</div><div class="ev-snip">${{esc(ev.snippet || "(sem trecho)")}}</div></div>`;
+        }}).join("") : '<div class="muted">Sem evidências indexadas.</div>'}}
+      </div>
+      ${{relBom.length ? `<div class="card"><h3>Materiais / BOM 7002 (${{relBom.length}})</h3><div>${{relBom.map(q =>
+        `<button type="button" class="chip" data-p2d-jump="bom7002" data-p2d-id="${{esc(q.codigo)}}"><span class="dot ${{q.inMemorial ? 'dot-OK' : 'dot-HIGH'}}"></span><strong>${{esc(q.codigo)}}</strong> <span class="muted">${{esc(q.totalQty)}} ${{esc(q.unit)}}</span></button>`
+      ).join("")}}</div></div>` : ""}}
+      ${{crops.length ? `<div class="card"><h3>Recortes Visuais (${{crops.length}})</h3><div class="gallery-grid">${{crops.slice(0, 6).map(e => {{
+        const cpg = e.page || 1;
+        const chref = pdfPageUrl(e.rel_path, e.fileUri, cpg, e.bbox || "");
+        const nb = Array.isArray(e.normBbox) ? e.normBbox.join(",") : "";
+        return `<div class="thumb-card" data-crop="${{esc(e.cropRelPath)}}" data-cap="${{esc((e.doc_code || e.rel_path) + ' · p.' + cpg)}}" data-pdf-href="${{esc(chref)}}" data-pdf-page="${{esc(cpg)}}" data-page-img="${{esc(e.pageRelPath || "")}}" data-norm-bbox="${{esc(nb)}}" data-bbox="${{esc(e.bbox || "")}}">
+          <img src="${{esc(e.cropRelPath)}}" loading="lazy" alt="${{esc(t.tag)}}">
+          <div class="thumb-cap"><span>${{esc(e.doc_code || e.rel_path)}} · p.${{esc(cpg)}}</span></div>
+        </div>`;
+      }}).join("")}}</div></div>` : ""}}`;
+    return;
+  }}
+
+  // Area overview
+  if (titleEl) titleEl.textContent = `Planta 2D · ${{a.doc_code}} (p.${{pg.page}})`;
+  const citedMissing = missingRefs.filter(r => (r.citedIn || []).includes(a.rel_path));
+  const spots = pg.hotspots || [];
+  pane.innerHTML = `
+    <div class="card">
+      <h2><span>${{esc(a.doc_code)}}</span>${{openBtn(a.rel_path, a.fileUri, resolveAbsPath(a), "Abrir PDF da Planta", "btn-link", pg.page, true)}}</h2>
+      <div><strong>${{esc(a.doc_title)}}</strong></div>
+      <div class="muted" style="margin-top:4px">Folha p.${{esc(pg.page)}} · ${{spots.length}} TAG(s) clicáveis</div>
+    </div>
+    ${{citedMissing.length ? `<div class="card"><h3>Documentos Faltantes Citados (${{citedMissing.length}})</h3><div>${{citedMissing.map(r =>
+      `<button type="button" class="chip" data-p2d-jump="missing" data-p2d-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span>${{esc(r.docRef)}}</button>`
+    ).join("")}}</div></div>` : ""}}
+    <div class="card">
+      <h3>TAGs nesta Folha (${{spots.length}})</h3>
+      <div>${{spots.length ? spots.map((h, idx) =>
+        `<button type="button" class="chip" data-p2d-pick="${{idx}}" data-p2d-tag="${{esc(h.tag)}}"><span class="dot dot-${{esc(h.status)}}"></span><strong>${{esc(h.tag)}}</strong> <span class="muted">${{esc((h.meaning || "").slice(0, 20))}}</span></button>`
+      ).join("") : '<span class="muted">Nenhum TAG com bbox nesta folha.</span>'}}</div>
+    </div>`;
+}}
+
+function loadPlanArea(areaRel, pageIdx = 0, targetTag = null) {{
+  const a = p2dAreas.find(x => x.rel_path === areaRel) || p2dAreas[0];
+  if (!a) {{ renderPlanHotspots(); renderPlanDetail(); return; }}
+  p2dState.areaRel = a.rel_path;
+  p2dState.pageIdx = Math.max(0, Math.min((a.interactivePages || []).length - 1, pageIdx));
+  p2dState.selectedTag = targetTag || null;
+  p2dState.selectedSpotIdx = -1;
+
+  const sel = document.getElementById("p2dAreaSelect");
+  if (sel && sel.value !== a.rel_path) sel.value = a.rel_path;
+
+  const pagesEl = document.getElementById("p2dPages");
+  if (pagesEl) {{
+    if (a.interactivePages.length > 1) {{
+      pagesEl.innerHTML = a.interactivePages.map((pg, idx) =>
+        `<button type="button" class="q-pill ${{idx === p2dState.pageIdx ? "active" : ""}}" data-p2d-pidx="${{idx}}">p.${{pg.page}}</button>`
+      ).join("");
+    }} else {{
+      pagesEl.innerHTML = "";
+    }}
+  }}
+
+  const pg = _curPlanPage();
+  const img = document.getElementById("p2dImg");
+  if (pg && img) {{
+    const onImgReady = () => {{
+      renderPlanHotspots();
+      renderPlanDetail();
+      if (p2dState.selectedTag) {{
+        const spot = (pg.hotspots || []).find(h => h.tag === p2dState.selectedTag);
+        if (spot) {{ fitPlanView(); focusPlanSpot(spot, 2.2); return; }}
+      }}
+      fitPlanView();
+    }};
+    if (img.getAttribute("src") !== pg.pageRelPath) {{
+      img.onload = onImgReady;
+      img.src = pg.pageRelPath;
+    }} else if (img.complete && img.naturalWidth > 0) {{
+      onImgReady();
+    }} else {{
+      img.onload = onImgReady;
+    }}
+  }} else {{
+    renderPlanHotspots();
+    renderPlanDetail();
+  }}
+}}
+
+function openInPlan2d(areaRel, pageNum, tag) {{
+  const pBtn = document.querySelector('.mode-btn[data-mode="plan2d"]');
+  if (pBtn) pBtn.click();
+  ensurePlan2dInit();
+  const a = p2dAreas.find(x => x.rel_path === areaRel) || p2dAreas[0];
+  if (!a) return;
+  let pidx = 0;
+  if (pageNum) {{
+    const found = (a.interactivePages || []).findIndex(p => p.page === pageNum);
+    if (found >= 0) pidx = found;
+  }}
+  loadPlanArea(a.rel_path, pidx, tag || null);
+}}
+
+function ensurePlan2dInit() {{
+  if (p2dState.inited) return;
+  p2dState.inited = true;
+
+  const sel = document.getElementById("p2dAreaSelect");
+  if (sel) {{
+    sel.innerHTML = p2dAreas.length
+      ? p2dAreas.map(a => {{
+          const tot = (a.interactivePages || []).reduce((acc, p) => acc + (p.hotspots || []).length, 0);
+          return `<option value="${{esc(a.rel_path)}}">${{esc(a.doc_code)}} · ${{esc((a.doc_title || "").slice(0, 34))}} (${{tot}} TAGs)</option>`;
+        }}).join("")
+      : '<option value="">Sem plantas 2D indexadas</option>';
+    sel.addEventListener("change", () => loadPlanArea(sel.value, 0, null));
+  }}
+
+  document.getElementById("p2dPages").addEventListener("click", (e) => {{
+    const b = e.target.closest("[data-p2d-pidx]");
+    if (!b) return;
+    loadPlanArea(p2dState.areaRel, Number(b.dataset.p2dPidx), null);
+  }});
+
+  document.querySelectorAll(".q-pill[data-p2dfilter]").forEach(b => {{
+    b.addEventListener("click", () => {{
+      p2dState.filter = b.dataset.p2dfilter || "all";
+      document.querySelectorAll(".q-pill[data-p2dfilter]").forEach(x => x.classList.toggle("active", x === b));
+      renderPlanHotspots();
+    }});
+  }});
+
+  document.getElementById("p2dShowBoxes").addEventListener("change", (e) => {{
+    p2dState.showBoxes = e.target.checked;
+    renderPlanHotspots();
+  }});
+
+  const p2dSearchEl = document.getElementById("p2dSearch");
+  p2dSearchEl.addEventListener("input", () => {{
+    p2dState.search = p2dSearchEl.value || "";
+    renderPlanHotspots();
+    const pg = _curPlanPage();
+    const q = p2dState.search.trim();
+    if (q && pg) {{
+      const hits = (pg.hotspots || []).filter(h => matchesQuery(`${{h.tag}} ${{h.meaning || ""}}`, q));
+      if (hits.length === 1) {{
+        p2dState.selectedTag = hits[0].tag;
+        p2dState.selectedSpotIdx = (pg.hotspots || []).indexOf(hits[0]);
+        renderPlanHotspots();
+        renderPlanDetail();
+        focusPlanSpot(hits[0], 2.2);
+      }}
+    }}
+  }});
+  p2dSearchEl.addEventListener("keydown", (e) => {{
+    if (e.key !== "Enter") return;
+    const q = (p2dSearchEl.value || "").trim();
+    const pg = _curPlanPage();
+    if (!q || !pg) return;
+    const hitIdx = (pg.hotspots || []).findIndex(h => matchesQuery(`${{h.tag}} ${{h.meaning || ""}}`, q));
+    if (hitIdx >= 0) {{
+      const h = pg.hotspots[hitIdx];
+      p2dState.selectedTag = h.tag;
+      p2dState.selectedSpotIdx = hitIdx;
+      renderPlanHotspots();
+      renderPlanDetail();
+      focusPlanSpot(h, 2.2);
+    }}
+  }});
+
+  const vp = document.getElementById("p2dViewport");
+  vp.addEventListener("wheel", (e) => {{
+    e.preventDefault();
+    const rect = vp.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.18 : 0.85;
+    const next = Math.max(0.35, Math.min(6.0, p2dState.scale * factor));
+    p2dState.tx = sx - ((sx - p2dState.tx) / p2dState.scale) * next;
+    p2dState.ty = sy - ((sy - p2dState.ty) / p2dState.scale) * next;
+    p2dState.scale = next;
+    applyPlanTransform();
+  }}, {{ passive: false }});
+
+  vp.addEventListener("mousedown", (e) => {{
+    if (e.button !== 0) return;
+    p2dState.panning = true;
+    p2dState.dragDist = 0;
+    p2dState.lastPtr = {{ x: e.clientX, y: e.clientY }};
+    vp.classList.add("dragging");
+  }});
+  window.addEventListener("mousemove", (e) => {{
+    if (!p2dState.panning) return;
+    const dx = e.clientX - p2dState.lastPtr.x;
+    const dy = e.clientY - p2dState.lastPtr.y;
+    p2dState.dragDist += Math.hypot(dx, dy);
+    p2dState.tx += dx;
+    p2dState.ty += dy;
+    p2dState.lastPtr = {{ x: e.clientX, y: e.clientY }};
+    applyPlanTransform();
+  }});
+  window.addEventListener("mouseup", (e) => {{
+    if (!p2dState.panning) return;
+    p2dState.panning = false;
+    vp.classList.remove("dragging");
+    if (p2dState.dragDist <= 4) {{
+      const spotEl = e.target.closest(".p2d-spot");
+      if (spotEl) {{
+        p2dState.selectedTag = spotEl.dataset.p2dTag;
+        p2dState.selectedSpotIdx = Number(spotEl.dataset.p2dIdx);
+        renderPlanHotspots();
+        renderPlanDetail();
+      }}
+    }}
+  }});
+
+  document.getElementById("p2dZoomIn").addEventListener("click", () => {{
+    const cx = vp.clientWidth / 2, cy = vp.clientHeight / 2;
+    const next = Math.min(6.0, p2dState.scale * 1.25);
+    p2dState.tx = cx - ((cx - p2dState.tx) / p2dState.scale) * next;
+    p2dState.ty = cy - ((cy - p2dState.ty) / p2dState.scale) * next;
+    p2dState.scale = next;
+    applyPlanTransform();
+  }});
+  document.getElementById("p2dZoomOut").addEventListener("click", () => {{
+    const cx = vp.clientWidth / 2, cy = vp.clientHeight / 2;
+    const next = Math.max(0.35, p2dState.scale * 0.8);
+    p2dState.tx = cx - ((cx - p2dState.tx) / p2dState.scale) * next;
+    p2dState.ty = cy - ((cy - p2dState.ty) / p2dState.scale) * next;
+    p2dState.scale = next;
+    applyPlanTransform();
+  }});
+  document.getElementById("p2dZoomFit").addEventListener("click", fitPlanView);
+
+  document.getElementById("p2dDetailPane").addEventListener("click", (e) => {{
+    if (e.target.closest("a")) return;
+    const clr = e.target.closest("[data-p2d-clear]");
+    if (clr) {{
+      p2dState.selectedTag = null;
+      p2dState.selectedSpotIdx = -1;
+      renderPlanHotspots();
+      renderPlanDetail();
+      fitPlanView();
+      return;
+    }}
+    const pick = e.target.closest("[data-p2d-pick]");
+    if (pick) {{
+      const idx = Number(pick.dataset.p2dPick);
+      const pg = _curPlanPage();
+      const spot = pg && pg.hotspots && pg.hotspots[idx];
+      if (spot) {{
+        p2dState.selectedTag = spot.tag;
+        p2dState.selectedSpotIdx = idx;
+        renderPlanHotspots();
+        renderPlanDetail();
+        focusPlanSpot(spot, 2.2);
+      }}
+      return;
+    }}
+    const jmp = e.target.closest("[data-p2d-jump]");
+    if (jmp) {{
+      const tp = jmp.dataset.p2dJump;
+      const gid = jmp.dataset.p2dId;
+      if (tp === "explorer") {{
+        const b = document.querySelector('.mode-btn[data-mode="explorer"]');
+        if (b) b.click();
+        selectNode("tag", gid);
+      }} else if (tp === "missing") {{
+        const b = document.querySelector('.mode-btn[data-mode="explorer"]');
+        if (b) b.click();
+        selectNode("missing", gid);
+      }} else if (tp === "bom7002") {{
+        qSelectedCode = gid;
+        const b = document.querySelector('.mode-btn[data-mode="bom7002"]');
+        if (b) b.click();
+        renderQuantTable();
+        renderQuantDetail(gid);
+      }} else if (tp === "graph") {{
+        const b = document.querySelector('.mode-btn[data-mode="graph"]');
+        if (b) b.click();
+        ensureGraphInit();
+        focusEgoNode(gid);
+      }}
+      return;
+    }}
+    const card = e.target.closest("[data-crop]");
+    if (card) openLightbox(card, "crop");
+  }});
+
+  if (p2dAreas.length) loadPlanArea(p2dAreas[0].rel_path, 0, null);
+  else {{ renderPlanHotspots(); renderPlanDetail(); }}
+}}
+
 // ---- Draggable Pane Splitters ----
-let expLeftW = 300, expRightW = 340, bomRightW = 420, graphRightW = 380;
+let expLeftW = 300, expRightW = 340, bomRightW = 420, graphRightW = 380, planRightW = 400;
 function bindSplitter(splitterId, onDrag) {{
   const el = document.getElementById(splitterId);
   if (!el) return;
@@ -4075,6 +4684,10 @@ bindSplitter("graphSplitter", (cx, vw) => {{
   graphRightW = Math.round(Math.max(260, Math.min(vw * 0.65, vw - cx)));
   document.getElementById("graphView").style.gridTemplateColumns = `1fr 6px ${{graphRightW}}px`;
   if (gState.inited) {{ resizeGraphCanvas(); drawGraph(); }}
+}});
+bindSplitter("planSplitter", (cx, vw) => {{
+  planRightW = Math.round(Math.max(280, Math.min(vw * 0.65, vw - cx)));
+  document.getElementById("plan2dView").style.gridTemplateColumns = `1fr 6px ${{planRightW}}px`;
 }});
 
 renderTree();
