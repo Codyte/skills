@@ -1219,7 +1219,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     str(rep_dir),
                     formats=("json", "html"),
                     profile_name="linde",
-                    scope="ALL",
+                    scope=None,
                     with_crops=True,
                     max_crops=10,
                 )
@@ -1476,6 +1476,60 @@ class TestProfilesAndReport(unittest.TestCase):
                 self.assertIn('t="n" s="5"><v>1</v>', sheet_xml)
                 self.assertIn("<autoFilter ref=\"A1:E3\"/>", table_xml)
                 self.assertIn("TableStyleMedium2", table_xml)
+
+    def test_cable_tag_hotspots_on_2d_plan(self) -> None:
+        """Cable List TAG_CABO / CIRC. matched on layout PDF produces cableTraces + CABLE hotspot on 2D plan."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "cable_plan_proj"
+            lc_path = proj_dir / "04. ELETRICA" / "&CR-E-LC 7053_Rev.0.xlsx"
+            _make_xlsx(
+                lc_path,
+                {
+                    "UP-3": [
+                        ["CIRC.", "ISOLAMENTO", "ORIGEM", "FUNÇÃO", "COD. ENGENHARIA"],
+                        ["UP3-25", "EPR/PVC", "PNL UP-3", "BLOC AREA RECEPTACLES", "CMEPR34"],
+                        ["CCP3-13", "EPR/PVC", "PNL CCP-3", "REMOTE I/O POWER", "CMEPR24"],
+                    ]
+                },
+            )
+            pdf_path = proj_dir / "04. ELETRICA" / "&CR-E-ZC 7008_Rev.0.pdf"
+            _make_pdf(pdf_path, ["Planta Eletrica"], annots_page1=["UP3-25", "CCP3-13"])
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope=None,
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            ct_by_tag = {c["tag"]: c for c in model.get("cableTraces", [])}
+            self.assertIn("UP3-25", ct_by_tag)
+            self.assertIn("CMEPR34", ct_by_tag["UP3-25"]["cableCodes"])
+            self.assertGreaterEqual(len(ct_by_tag["UP3-25"]["evidences"]), 1)
+
+            area = next(a for a in model["areasSummary"] if a["doc_code"] == "&CR-E-ZC 7008")
+            spots = area["interactivePages"][0]["hotspots"]
+            up_spot = next((s for s in spots if s["tag"] == "UP3-25"), None)
+            self.assertIsNotNone(up_spot)
+            self.assertEqual(up_spot["kind"], "cable")
+            self.assertEqual(up_spot["status"], "CABLE")
+
+            html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
+            for needle in ("cableTraces", "spot-CABLE", "p2dShowCables"):
+                self.assertIn(needle, html_text)
 
 
 if __name__ == "__main__":

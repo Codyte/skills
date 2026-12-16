@@ -24,7 +24,7 @@ from .profiles import (
     load_profile,
     normalize_tag_key,
 )
-from .quantities import aggregate_quantities
+from .quantities import aggregate_quantities, extract_cable_tag_catalog
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
 CRITICAL_DOC_PRIORITY_RE = re.compile(r"-(?:LB|LC|ZH|ZK)\b", re.IGNORECASE)
@@ -579,6 +579,87 @@ def build_report_model(
         for src in qb.get("sources", []):
             if src.get("rel_path") and not src.get("absPath"):
                 src["absPath"] = strip_long_path(os.path.abspath(os.path.join(proj_dir, src["rel_path"])))
+
+    # Match authoritative Cable List TAG_CABO circuits against pdf_annot on layout PDFs (areasSummary)
+    cable_catalog = extract_cable_tag_catalog(
+        conn,
+        proj_dir,
+        profile_name=profile_name,
+        scope=scope,
+        latest_only=latest_only,
+    )
+    cable_traces: List[Dict[str, Any]] = []
+    if cable_catalog and areas_summary:
+        inst_tags_upper: Set[str] = set()
+        for tr in trace_matrix:
+            inst_tags_upper.add(tr["tag"].upper())
+            for al in tr.get("aliases") or []:
+                inst_tags_upper.add(al.upper())
+
+        area_sha_map: Dict[str, List[Tuple[str, str]]] = {}
+        area_rps = [a["rel_path"] for a in areas_summary if a.get("rel_path", "").lower().endswith(".pdf")]
+        for rp_batch in _chunked(area_rps):
+            ph = ",".join("?" for _ in rp_batch)
+            for fr in conn.execute(
+                f"SELECT rel_path, sha256, doc_code FROM files WHERE rel_path IN ({ph})",
+                rp_batch,
+            ).fetchall():
+                area_sha_map.setdefault(fr["sha256"], []).append((fr["rel_path"], fr["doc_code"] or os.path.basename(fr["rel_path"])))
+
+        cable_ev_map: Dict[str, Dict[str, Any]] = {}
+        strict_ctok_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./]{2,24})(?![A-Z0-9\-/])")
+        for sha_batch in _chunked(sorted(area_sha_map.keys())):
+            ph = ",".join("?" for _ in sha_batch)
+            crows = conn.execute(
+                f"SELECT sha256, page, location, bbox, text FROM chunks "
+                f"WHERE sha256 IN ({ph}) AND kind = 'pdf_annot' AND bbox IS NOT NULL",
+                sha_batch,
+            ).fetchall()
+            for cr in crows:
+                txt = (cr["text"] or "").strip().upper()
+                if not txt or not cr["page"]:
+                    continue
+                tokens = set(strict_ctok_re.findall(txt))
+                if len(txt) >= 3:
+                    tokens.add(txt)
+                matched = [tok for tok in tokens if tok in cable_catalog and tok not in inst_tags_upper]
+                if not matched:
+                    continue
+                pg = int(cr["page"])
+                for rp, dc in area_sha_map.get(cr["sha256"], []):
+                    abs_pdf = strip_long_path(os.path.abspath(os.path.join(proj_dir, rp)))
+                    furi = _to_file_uri(abs_pdf, page=pg)
+                    for tok in matched:
+                        rec = cable_ev_map.setdefault(tok, {"areas": set(), "evidences": [], "seen": set()})
+                        rec["areas"].add(dc)
+                        ek = (rp, pg, cr["bbox"])
+                        if ek not in rec["seen"]:
+                            rec["seen"].add(ek)
+                            rec["evidences"].append(
+                                {
+                                    "doc_code": dc,
+                                    "rel_path": rp,
+                                    "page": pg,
+                                    "location": cr["location"] or f"p.{pg}:annot",
+                                    "bbox": cr["bbox"],
+                                    "fileUri": furi,
+                                }
+                            )
+
+        for tag in sorted(cable_ev_map.keys()):
+            cat_e = cable_catalog[tag]
+            ev_e = cable_ev_map[tag]
+            cable_traces.append(
+                {
+                    "tag": tag,
+                    "totalMeters": round(float(cat_e["totalMeters"]), 3),
+                    "cableCodes": sorted(cat_e["cableCodes"]),
+                    "cableLists": cat_e["cableLists"][:12],
+                    "areas": sorted(ev_e["areas"]),
+                    "evidences": ev_e["evidences"],
+                }
+            )
+
     bom_summary = catalog_audit["summary"] if catalog_audit else {}
     metrics = {
         "scopedFiles": len(scoped_files),
@@ -625,6 +706,7 @@ def build_report_model(
         "catalogAudit": catalog_audit,
         "quantifiedBom": quantified_bom,
         "traceMatrix": trace_matrix,
+        "cableTraces": cable_traces,
         "findings": findings,
     }
 
@@ -1029,8 +1111,9 @@ def _render_evidence_crops(
         finally:
             doc.close()
 
-    # Build interactivePages + ALL clickable TAG hotspots for every PDF in areasSummary (Planta 2D)
+    # Build interactivePages + ALL clickable TAG & Cable hotspots for every PDF in areasSummary (Planta 2D)
     trace_rows = model.get("traceMatrix", [])
+    cable_rows = model.get("cableTraces", [])
     for area in model.get("areasSummary", []):
         arp = area.get("rel_path", "")
         if not arp.lower().endswith(".pdf"):
@@ -1039,7 +1122,7 @@ def _render_evidence_crops(
         if not os.path.exists(long_path(abs_pdf)):
             continue
         adc = area.get("doc_code") or ""
-        ev_by_page: Dict[int, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
+        ev_by_page: Dict[int, List[Tuple[str, Dict[str, Any], Dict[str, Any]]]] = {}
         for row in trace_rows:
             for ev in row.get("evidences", []):
                 ev_rp = ev.get("rel_path", "")
@@ -1048,7 +1131,16 @@ def _render_evidence_crops(
                     pg = ev.get("page")
                     bb = ev.get("bbox")
                     if pg and bb:
-                        ev_by_page.setdefault(int(pg), []).append((row, ev))
+                        ev_by_page.setdefault(int(pg), []).append(("inst", row, ev))
+        for crow in cable_rows:
+            for ev in crow.get("evidences", []):
+                ev_rp = ev.get("rel_path", "")
+                ev_dc = ev.get("doc_code") or ""
+                if ev_rp == arp or (adc and ev_dc == adc):
+                    pg = ev.get("page")
+                    bb = ev.get("bbox")
+                    if pg and bb:
+                        ev_by_page.setdefault(int(pg), []).append(("cable", crow, ev))
         pages_needed = sorted(ev_by_page.keys()) if ev_by_page else [1]
         interactive_pages: List[Dict[str, Any]] = []
         doc = pymupdf.open(long_path(abs_pdf))
@@ -1064,7 +1156,7 @@ def _render_evidence_crops(
                 ph = page.rect.height or 1.0
                 hotspots: List[Dict[str, Any]] = []
                 seen_spots: Set[Tuple[str, float, float]] = set()
-                for row, ev in ev_by_page.get(pno, []):
+                for hkind, row, ev in ev_by_page.get(pno, []):
                     try:
                         coords = [float(x) for x in str(ev["bbox"]).split(",")]
                         if len(coords) != 4:
@@ -1084,13 +1176,24 @@ def _render_evidence_crops(
                     if dedup_k in seen_spots:
                         continue
                     seen_spots.add(dedup_k)
-                    hotspots.append({
-                        "tag": row["tag"],
-                        "status": row.get("status", "OK"),
-                        "meaning": row.get("meaning", ""),
-                        "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
-                        "bbox": ev["bbox"],
-                    })
+                    if hkind == "cable":
+                        hotspots.append({
+                            "tag": row["tag"],
+                            "kind": "cable",
+                            "status": "CABLE",
+                            "meaning": "Cabo / Circuito (LC)",
+                            "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
+                            "bbox": ev["bbox"],
+                        })
+                    else:
+                        hotspots.append({
+                            "tag": row["tag"],
+                            "kind": "inst",
+                            "status": row.get("status", "OK"),
+                            "meaning": row.get("meaning", ""),
+                            "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
+                            "bbox": ev["bbox"],
+                        })
                 interactive_pages.append({
                     "page": pno,
                     "pageRelPath": rel_pg,
@@ -1522,6 +1625,8 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .p2d-spot.st-LAYOUT_ONLY {{ border-color: #ea580c; background: rgba(234, 88, 12, 0.18); }}
   .p2d-spot.st-LIST_ONLY {{ border-color: #2563eb; background: rgba(37, 99, 235, 0.14); }}
   .p2d-spot.st-SINGLE_DOC {{ border-color: #64748b; background: rgba(100, 116, 139, 0.14); }}
+  .p2d-spot.st-CABLE, .p2d-spot.spot-CABLE {{ border-color: #7c3aed; background: rgba(124, 58, 237, 0.14); }}
+  .b-CABLE, .dot-CABLE {{ background: #7c3aed; }}
   .p2d-spot.match {{ z-index: 8; border-color: #f59e0b; background: rgba(245, 158, 11, 0.28); box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.55); }}
   .p2d-spot.selected {{ z-index: 10; border: 3px solid #dc2626; background: rgba(254, 240, 138, 0.34); box-shadow: 0 0 0 5px rgba(220, 38, 38, 0.45); animation: p2dSelPulse 2.2s ease-in-out infinite; }}
   .p2d-label {{ position: absolute; left: 50%; bottom: calc(100% + 4px); transform: translateX(-50%); background: #0f172a; color: #fff; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 6px rgba(0,0,0,.35); }}
@@ -1705,7 +1810,9 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
       <button type="button" class="q-pill active" data-p2dfilter="all">Todos</button>
       <button type="button" class="q-pill" data-p2dfilter="OK">OK</button>
       <button type="button" class="q-pill" data-p2dfilter="orphan">Órfãos</button>
+      <button type="button" class="q-pill" data-p2dfilter="CABLE">Cabos</button>
       <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);cursor:pointer"><input type="checkbox" id="p2dShowBoxes" checked> Mostrar caixas</label>
+      <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);cursor:pointer"><input type="checkbox" id="p2dShowCables" checked> Mostrar cabos</label>
       <button type="button" class="crumb-back" id="p2dZoomOut" title="Reduzir zoom">−</button>
       <button type="button" class="crumb-back" id="p2dZoomFit" title="Ajustar planta na tela">Ajustar</button>
       <button type="button" class="crumb-back" id="p2dZoomIn" title="Ampliar zoom">+</button>
@@ -1721,6 +1828,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#16a34a"></span>OK</span>
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#ea580c"></span>Órfão / Layout-Only</span>
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#2563eb"></span>List-Only</span>
+      <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#7c3aed"></span>Cabo / Circuito (LC)</span>
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#f59e0b"></span>Busca</span>
       <span class="g-stats" id="p2dStats"></span>
     </div>
@@ -1858,6 +1966,8 @@ function showToast(msg) {{
 const m = MODEL.metrics || {{}};
 const areas = MODEL.areasSummary || [];
 const trace = MODEL.traceMatrix || [];
+const cableTraces = MODEL.cableTraces || [];
+const cableByTag = new Map(cableTraces.map(c => [c.tag, c]));
 const audit = MODEL.catalogAudit;
 const missingRefs = (MODEL.inventory && MODEL.inventory.missingDocRefs) || [];
 const findings = MODEL.findings || [];
@@ -4217,10 +4327,12 @@ const p2dState = {{
   areaRel: null,
   pageIdx: 0,
   selectedTag: null,
+  selectedKind: "inst",
   selectedSpotIdx: -1,
   filter: "all",
   search: "",
   showBoxes: true,
+  showCables: true,
   tx: 0,
   ty: 0,
   scale: 1,
@@ -4300,8 +4412,11 @@ function renderPlanHotspots() {{
   let visible = 0;
   let html = "";
   spots.forEach((h, idx) => {{
-    if (p2dState.filter === "OK" && h.status !== "OK") return;
-    if (p2dState.filter === "orphan" && h.status === "OK") return;
+    const isCable = h.kind === "cable" || h.status === "CABLE";
+    if (isCable && !p2dState.showCables && p2dState.filter !== "CABLE") return;
+    if (p2dState.filter === "CABLE" && !isCable) return;
+    if (p2dState.filter === "OK" && (isCable || h.status !== "OK")) return;
+    if (p2dState.filter === "orphan" && (isCable || h.status === "OK")) return;
     visible++;
     const [nx0, ny0, nx1, ny1] = h.normBbox;
     const cx = ((nx0 + nx1) / 2) * 100;
@@ -4310,9 +4425,9 @@ function renderPlanHotspots() {{
     const nh = Math.max(1.0, (ny1 - ny0) * 100 + 0.5);
     const isSel = (p2dState.selectedTag === h.tag) && (p2dState.selectedSpotIdx === idx || p2dState.selectedSpotIdx < 0);
     const isMatch = q && matchesQuery(`${{h.tag}} ${{h.meaning || ""}}`, q);
-    const cls = `p2d-spot st-${{esc(h.status || "OK")}}${{isSel ? " selected" : ""}}${{isMatch ? " match" : ""}}`;
+    const cls = `p2d-spot st-${{esc(h.status || "OK")}}${{isCable ? " spot-CABLE" : ""}}${{isSel ? " selected" : ""}}${{isMatch ? " match" : ""}}`;
     const lbl = isSel ? `<span class="p2d-label">${{esc(h.tag)}}</span>` : "";
-    html += `<div class="${{cls}}" data-p2d-idx="${{idx}}" data-p2d-tag="${{esc(h.tag)}}" title="${{esc(h.tag + (h.meaning ? ' · ' + h.meaning : ''))}}" style="left:${{cx}}%;top:${{cy}}%;width:${{nw}}%;height:${{nh}}%">${{lbl}}</div>`;
+    html += `<div class="${{cls}}" data-p2d-idx="${{idx}}" data-p2d-tag="${{esc(h.tag)}}" data-p2d-kind="${{isCable ? "cable" : "inst"}}" title="${{esc(h.tag + (h.meaning ? ' · ' + h.meaning : ''))}}" style="left:${{cx}}%;top:${{cy}}%;width:${{nw}}%;height:${{nh}}%">${{lbl}}</div>`;
   }});
   box.innerHTML = html;
   if (stEl) stEl.textContent = `${{visible}} / ${{spots.length}} TAGs clicáveis nesta folha`;
@@ -4331,9 +4446,54 @@ function renderPlanDetail() {{
   }}
 
   if (p2dState.selectedTag) {{
-    const t = traceByTag.get(p2dState.selectedTag);
     const spot = (pg.hotspots || []).find((h, i) => h.tag === p2dState.selectedTag && (p2dState.selectedSpotIdx < 0 || i === p2dState.selectedSpotIdx))
       || (pg.hotspots || []).find(h => h.tag === p2dState.selectedTag);
+    const isCableSel = (p2dState.selectedKind === "cable" || (spot && spot.kind === "cable") || (!traceByTag.has(p2dState.selectedTag) && cableByTag.has(p2dState.selectedTag)));
+    if (isCableSel && cableByTag.has(p2dState.selectedTag)) {{
+      const ct = cableByTag.get(p2dState.selectedTag);
+      if (titleEl) titleEl.textContent = `Cabo / Circuito · ${{ct.tag}}`;
+      const pdfHref = pdfPageUrl(a.rel_path, a.fileUri, pg.page, (spot && spot.bbox) || "");
+      const metersBadge = ct.totalMeters > 0 ? `<span class="badge b-OK">${{Number(ct.totalMeters).toLocaleString("pt-BR", {{maximumFractionDigits: 2}})}} m</span>` : "";
+      const codeChips = (ct.cableCodes || []).map(cd =>
+        `<button type="button" class="chip" data-p2d-jump="bom7002" data-p2d-id="${{esc(cd)}}"><span class="dot dot-CABLE"></span><code>${{esc(cd)}}</code></button>`
+      ).join("");
+      const lcItems = (ct.cableLists || []).map(lc => `
+        <div class="ev-item">
+          <div class="ev-head">
+            <div><strong>${{esc(lc.doc_code)}}</strong> · <span class="muted">${{esc(lc.location)}}</span></div>
+            ${{openBtn(lc.rel_path, lc.fileUri, resolveAbsPath(lc), "Abrir original")}}
+          </div>
+          <div class="ev-snip">${{lc.cableCode ? `<code>${{esc(lc.cableCode)}}</code> ` : ""}}${{lc.qty > 0 ? `<strong>${{Number(lc.qty).toLocaleString("pt-BR", {{maximumFractionDigits: 2}})}} ${{esc(lc.unit || "m")}}</strong> · ` : ""}}${{esc(lc.detail || "(sem descrição de origem/função)")}}</div>
+        </div>`).join("");
+      const seenSheet = new Set();
+      const sheetChips = (ct.evidences || []).filter(ev => {{
+        const k = `${{ev.rel_path}}::${{ev.page}}`;
+        if (seenSheet.has(k)) return false;
+        seenSheet.add(k);
+        return true;
+      }}).map(ev =>
+        `<button type="button" class="chip" data-p2d-goto-area="${{esc(ev.rel_path)}}" data-p2d-goto-page="${{esc(ev.page || 1)}}" data-p2d-goto-tag="${{esc(ct.tag)}}">🗺️ <strong>${{esc(ev.doc_code)}}</strong> <span class="muted">p.${{esc(ev.page || 1)}}</span></button>`
+      ).join("");
+      pane.innerHTML = `
+        <div class="card">
+          <h2><span>${{esc(ct.tag)}}</span><span class="badge b-CABLE">CABO / CIRCUITO</span>${{metersBadge}}</h2>
+          ${{codeChips ? `<div style="margin-top:6px">${{codeChips}}</div>` : ""}}
+          <div style="margin-top:9px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${{pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg.page)}})</a>` : ""}}
+            <button type="button" class="crumb-back" data-p2d-clear="1">← Planta</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Listas de Cabos (${{(ct.cableLists || []).length}})</h3>
+          ${{lcItems || '<div class="muted">Sem entradas de LC.</div>'}}
+        </div>
+        <div class="card">
+          <h3>Plantas onde este circuito passa (${{(ct.areas || []).length}})</h3>
+          <div>${{sheetChips || '<span class="muted">—</span>'}}</div>
+        </div>`;
+      return;
+    }}
+    const t = traceByTag.get(p2dState.selectedTag);
     if (!t) {{ p2dState.selectedTag = null; renderPlanDetail(); return; }}
     if (titleEl) titleEl.textContent = `Planta 2D · ${{t.tag}}`;
 
@@ -4571,6 +4731,13 @@ function ensurePlan2dInit() {{
     p2dState.showBoxes = e.target.checked;
     renderPlanHotspots();
   }});
+  const p2dShowCabEl = document.getElementById("p2dShowCables");
+  if (p2dShowCabEl) {{
+    p2dShowCabEl.addEventListener("change", (e) => {{
+      p2dState.showCables = e.target.checked;
+      renderPlanHotspots();
+    }});
+  }}
 
   const p2dSearchEl = document.getElementById("p2dSearch");
   p2dSearchEl.addEventListener("input", () => {{
@@ -4644,6 +4811,7 @@ function ensurePlan2dInit() {{
       const spotEl = e.target.closest(".p2d-spot");
       if (spotEl) {{
         p2dState.selectedTag = spotEl.dataset.p2dTag;
+        p2dState.selectedKind = spotEl.dataset.p2dKind || "inst";
         p2dState.selectedSpotIdx = Number(spotEl.dataset.p2dIdx);
         renderPlanHotspots();
         renderPlanDetail();
@@ -4687,11 +4855,18 @@ function ensurePlan2dInit() {{
       const spot = pg && pg.hotspots && pg.hotspots[idx];
       if (spot) {{
         p2dState.selectedTag = spot.tag;
+        p2dState.selectedKind = spot.kind || "inst";
         p2dState.selectedSpotIdx = idx;
         renderPlanHotspots();
         renderPlanDetail();
         focusPlanSpot(spot, 2.2);
       }}
+      return;
+    }}
+    const gotoBtn = e.target.closest("[data-p2d-goto-area]");
+    if (gotoBtn) {{
+      p2dState.selectedKind = "cable";
+      openInPlan2d(gotoBtn.dataset.p2dGotoArea, Number(gotoBtn.dataset.p2dGotoPage || 1), gotoBtn.dataset.p2dGotoTag || "");
       return;
     }}
     const jmp = e.target.closest("[data-p2d-jump]");
