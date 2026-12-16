@@ -1129,7 +1129,7 @@ def _render_evidence_crops(
         rel_pg = f"crops/pages/{page_counter}_{stem}_p{page_num_1}.png"
         os.makedirs(long_path(pages_dir), exist_ok=True)
         max_dim = max(pg.rect.width, pg.rect.height)
-        scale = min(3.0, max(0.5, target_max_dim / max_dim)) if max_dim > 0 else 1.0
+        scale = min(3.2, max(0.5, target_max_dim / max_dim)) if max_dim > 0 else 1.0
         p_pix = pg.get_pixmap(matrix=pymupdf.Matrix(scale, scale), annots=True, alpha=False)
         if p_pix.n == 3 and p_pix.width > 0 and p_pix.height > 0:
             p_pix = pymupdf.Pixmap(
@@ -1181,7 +1181,7 @@ def _render_evidence_crops(
                 written_files.append(strip_long_path(os.path.abspath(out_png)))
 
                 clean_abs = strip_long_path(os.path.abspath(abs_pdf))
-                rel_page = _ensure_page_png(doc, clean_abs, page_num, 4800.0 if clean_abs in area_pdf_set else 1800.0)
+                rel_page = _ensure_page_png(doc, clean_abs, page_num, 6400.0 if clean_abs in area_pdf_set else 1800.0)
                 if rel_page:
                     pw = page.rect.width or 1.0
                     ph = page.rect.height or 1.0
@@ -1422,7 +1422,7 @@ def _render_evidence_crops(
             for pno in pages_needed:
                 if pno < 1 or pno > len(doc):
                     continue
-                rel_pg = _ensure_page_png(doc, abs_pdf, pno, 4800.0)
+                rel_pg = _ensure_page_png(doc, abs_pdf, pno, 6400.0)
                 if not rel_pg:
                     continue
                 hotspots: List[Dict[str, Any]] = []
