@@ -1134,9 +1134,51 @@ def _render_evidence_crops(
         finally:
             doc.close()
 
-    # Build interactivePages + ALL clickable TAG & Cable hotspots for every PDF in areasSummary (Planta 2D)
+    # Build interactivePages + ALL clickable TAG, Cable, Section & Orphan-Cable hotspots for every PDF in areasSummary (Planta 2D)
     trace_rows = model.get("traceMatrix", [])
     cable_rows = model.get("cableTraces", [])
+    sec_target_re = re.compile(r"^(CORTE|VISTA|SE[ÇC][ÃA]O)\s+([A-Z]{1,2})(?:\s*[-–]\s*\2)?$")
+    orphan_cable_re = re.compile(
+        r"^(?:CCP\d+(?:-[A-Z0-9]{1,3})?-(?:PE|IE)|PETGEN\d+-\d+|DS-RM\d{3,4}[A-Z]?|C\d{2}-\d{1,2}|(?:UP|LP|CCP|QDSA|DJC|A\dFV)\d{1,2}-\d{1,2}[A-Z]?)$"
+    )
+    strict_tok_p2d_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./]{2,24})(?![A-Z0-9\-/])")
+    known_tags_upper: Set[str] = set()
+    for tr in trace_rows:
+        tu = tr["tag"].upper()
+        known_tags_upper.add(tu)
+        known_tags_upper.add(tu.replace("-", ""))
+        for al in tr.get("aliases") or []:
+            au = al.upper()
+            known_tags_upper.add(au)
+            known_tags_upper.add(au.replace("-", ""))
+    for cr in cable_rows:
+        cu = cr["tag"].upper()
+        known_tags_upper.add(cu)
+        known_tags_upper.add(cu.replace("-", ""))
+
+    def _bbox_to_norm(doc_obj: Any, pno_1: int, bbox_s: str) -> Optional[List[float]]:
+        if pno_1 < 1 or pno_1 > len(doc_obj):
+            return None
+        try:
+            coords = [float(x) for x in str(bbox_s).split(",")]
+            if len(coords) != 4:
+                return None
+        except ValueError:
+            return None
+        pg_obj = doc_obj[pno_1 - 1]
+        r_obj = pymupdf.Rect(*coords)
+        if pg_obj.rotation != 0:
+            r_obj = r_obj * pg_obj.rotation_matrix
+        pw_v = pg_obj.rect.width or 1.0
+        ph_v = pg_obj.rect.height or 1.0
+        nx0_v = max(0.0, min(1.0, (r_obj.x0 - pg_obj.rect.x0) / pw_v))
+        ny0_v = max(0.0, min(1.0, (r_obj.y0 - pg_obj.rect.y0) / ph_v))
+        nx1_v = max(0.0, min(1.0, (r_obj.x1 - pg_obj.rect.x0) / pw_v))
+        ny1_v = max(0.0, min(1.0, (r_obj.y1 - pg_obj.rect.y0) / ph_v))
+        if nx1_v <= nx0_v or ny1_v <= ny0_v:
+            return None
+        return [round(nx0_v, 5), round(ny0_v, 5), round(nx1_v, 5), round(ny1_v, 5)]
+
     for area in model.get("areasSummary", []):
         arp = area.get("rel_path", "")
         if not arp.lower().endswith(".pdf"):
@@ -1164,38 +1206,118 @@ def _render_evidence_crops(
                     bb = ev.get("bbox")
                     if pg and bb:
                         ev_by_page.setdefault(int(pg), []).append(("cable", crow, ev))
-        pages_needed = sorted(ev_by_page.keys()) if ev_by_page else [1]
+
+        # Query all pdf_annot chunks of this layout PDF for Section/View hyperlinks & Orphan Cables
+        extra_spots_by_page: Dict[int, List[Dict[str, Any]]] = {}
+        pages_needed_set: Set[int] = set(ev_by_page.keys())
         interactive_pages: List[Dict[str, Any]] = []
         doc = pymupdf.open(long_path(abs_pdf))
         try:
+            if conn is not None:
+                frow = conn.execute("SELECT sha256 FROM files WHERE rel_path = ? LIMIT 1", (arp,)).fetchone()
+                if frow:
+                    arows = conn.execute(
+                        "SELECT page, bbox, text FROM chunks WHERE sha256 = ? AND kind = 'pdf_annot' AND bbox IS NOT NULL",
+                        (frow["sha256"],),
+                    ).fetchall()
+                    # Step A: Section/View targets (strip AutoCAD %%U underline prefix)
+                    sec_targets: Dict[str, Dict[str, Any]] = {}
+                    for ar in arows:
+                        pno_a = int(ar["page"] or 0)
+                        raw_t = (ar["text"] or "").strip()
+                        if not raw_t or pno_a < 1:
+                            continue
+                        norm_t = re.sub(r"^(?:%%[Uu])+", "", raw_t).strip().upper()
+                        sm = sec_target_re.match(norm_t)
+                        if sm:
+                            kw, ltr = sm.group(1), sm.group(2)
+                            if ltr not in sec_targets:
+                                nb = _bbox_to_norm(doc, pno_a, ar["bbox"])
+                                if nb:
+                                    lbl = f"{kw} {ltr}" if kw == "VISTA" else f"{kw} {ltr}-{ltr}"
+                                    sec_targets[ltr] = {
+                                        "label": lbl,
+                                        "page": pno_a,
+                                        "normBbox": nb,
+                                        "bbox": ar["bbox"],
+                                    }
+                                    pages_needed_set.add(pno_a)
+                    # Step B: Link callout bubbles to targets + back-links
+                    first_callout: Dict[str, Tuple[int, List[float]]] = {}
+                    for ar in arows:
+                        pno_a = int(ar["page"] or 0)
+                        raw_t = (ar["text"] or "").strip()
+                        if not raw_t or pno_a < 1:
+                            continue
+                        norm_t = re.sub(r"^(?:%%[Uu])+", "", raw_t).strip().upper()
+                        if norm_t in sec_targets and pno_a != sec_targets[norm_t]["page"]:
+                            nb = _bbox_to_norm(doc, pno_a, ar["bbox"])
+                            if nb:
+                                tgt = sec_targets[norm_t]
+                                extra_spots_by_page.setdefault(pno_a, []).append({
+                                    "tag": tgt["label"],
+                                    "kind": "section",
+                                    "status": "SECTION",
+                                    "meaning": f"Ir para {tgt['label']} (p.{tgt['page']})",
+                                    "normBbox": nb,
+                                    "bbox": ar["bbox"],
+                                    "targetPage": tgt["page"],
+                                    "targetNormBbox": tgt["normBbox"],
+                                })
+                                pages_needed_set.add(pno_a)
+                                first_callout.setdefault(norm_t, (pno_a, nb))
+                    for ltr, (c_pg, c_nb) in first_callout.items():
+                        tgt = sec_targets[ltr]
+                        extra_spots_by_page.setdefault(tgt["page"], []).append({
+                            "tag": tgt["label"],
+                            "kind": "section",
+                            "status": "SECTION",
+                            "meaning": f"Voltar para planta (p.{c_pg})",
+                            "normBbox": tgt["normBbox"],
+                            "bbox": tgt["bbox"],
+                            "targetPage": c_pg,
+                            "targetNormBbox": c_nb,
+                        })
+                    # Step C: Orphan electrical circuits (on 2D plan, missing from all LCs)
+                    for ar in arows:
+                        pno_a = int(ar["page"] or 0)
+                        raw_t = (ar["text"] or "").strip().upper()
+                        if not raw_t or pno_a < 1:
+                            continue
+                        toks = set(strict_tok_p2d_re.findall(raw_t))
+                        if len(raw_t) >= 3:
+                            toks.add(raw_t)
+                        for tok in sorted(toks):
+                            if not orphan_cable_re.match(tok):
+                                continue
+                            if tok in known_tags_upper or tok.replace("-", "") in known_tags_upper:
+                                continue
+                            nb = _bbox_to_norm(doc, pno_a, ar["bbox"])
+                            if nb:
+                                extra_spots_by_page.setdefault(pno_a, []).append({
+                                    "tag": tok,
+                                    "kind": "orphan_cable",
+                                    "status": "ORPHAN_CABLE",
+                                    "meaning": "Circuito na planta (ausente nas LCs .xlsx)",
+                                    "normBbox": nb,
+                                    "bbox": ar["bbox"],
+                                })
+                                pages_needed_set.add(pno_a)
+
+            pages_needed = sorted(pages_needed_set) if pages_needed_set else [1]
             for pno in pages_needed:
                 if pno < 1 or pno > len(doc):
                     continue
                 rel_pg = _ensure_page_png(doc, abs_pdf, pno, 4800.0)
                 if not rel_pg:
                     continue
-                page = doc[pno - 1]
-                pw = page.rect.width or 1.0
-                ph = page.rect.height or 1.0
                 hotspots: List[Dict[str, Any]] = []
                 seen_spots: Set[Tuple[str, float, float]] = set()
                 for hkind, row, ev in ev_by_page.get(pno, []):
-                    try:
-                        coords = [float(x) for x in str(ev["bbox"]).split(",")]
-                        if len(coords) != 4:
-                            continue
-                    except ValueError:
+                    nb = _bbox_to_norm(doc, pno, str(ev["bbox"]))
+                    if not nb:
                         continue
-                    rect = pymupdf.Rect(*coords)
-                    if page.rotation != 0:
-                        rect = rect * page.rotation_matrix
-                    nx0 = max(0.0, min(1.0, (rect.x0 - page.rect.x0) / pw))
-                    ny0 = max(0.0, min(1.0, (rect.y0 - page.rect.y0) / ph))
-                    nx1 = max(0.0, min(1.0, (rect.x1 - page.rect.x0) / pw))
-                    ny1 = max(0.0, min(1.0, (rect.y1 - page.rect.y0) / ph))
-                    if nx1 <= nx0 or ny1 <= ny0:
-                        continue
-                    dedup_k = (row["tag"], round((nx0 + nx1) / 2.0, 3), round((ny0 + ny1) / 2.0, 3))
+                    dedup_k = (row["tag"], round((nb[0] + nb[2]) / 2.0, 3), round((nb[1] + nb[3]) / 2.0, 3))
                     if dedup_k in seen_spots:
                         continue
                     seen_spots.add(dedup_k)
@@ -1205,7 +1327,7 @@ def _render_evidence_crops(
                             "kind": "cable",
                             "status": "CABLE",
                             "meaning": "Cabo / Circuito (LC)",
-                            "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
+                            "normBbox": nb,
                             "bbox": ev["bbox"],
                         })
                     else:
@@ -1214,9 +1336,16 @@ def _render_evidence_crops(
                             "kind": "inst",
                             "status": row.get("status", "OK"),
                             "meaning": row.get("meaning", ""),
-                            "normBbox": [round(nx0, 5), round(ny0, 5), round(nx1, 5), round(ny1, 5)],
+                            "normBbox": nb,
                             "bbox": ev["bbox"],
                         })
+                for ex_spot in extra_spots_by_page.get(pno, []):
+                    nb = ex_spot["normBbox"]
+                    dedup_k = (ex_spot["tag"], round((nb[0] + nb[2]) / 2.0, 3), round((nb[1] + nb[3]) / 2.0, 3))
+                    if dedup_k in seen_spots:
+                        continue
+                    seen_spots.add(dedup_k)
+                    hotspots.append(ex_spot)
                 interactive_pages.append({
                     "page": pno,
                     "pageRelPath": rel_pg,
@@ -1650,6 +1779,10 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .p2d-spot.st-SINGLE_DOC {{ border-color: #64748b; background: rgba(100, 116, 139, 0.12); }}
   .p2d-spot.st-CABLE, .p2d-spot.spot-CABLE {{ min-width: 0; min-height: 0; border-color: #7c3aed; background: rgba(124, 58, 237, 0.12); }}
   .b-CABLE, .dot-CABLE {{ background: #7c3aed; }}
+  .p2d-spot.st-SECTION, .p2d-spot.spot-SECTION {{ min-width: 14px; min-height: 14px; border: 1.5px solid #0891b2; background: rgba(8, 145, 178, 0.16); border-radius: 999px; }}
+  .b-SECTION, .dot-SECTION {{ background: #0891b2; }}
+  .p2d-spot.st-ORPHAN_CABLE, .p2d-spot.spot-ORPHAN_CABLE {{ min-width: 0; min-height: 0; border: 1px dashed #d97706; background: rgba(245, 158, 11, 0.14); }}
+  .b-ORPHAN_CABLE, .dot-ORPHAN_CABLE {{ background: #d97706; }}
   .p2d-spot.match {{ z-index: 18; border-color: #f59e0b; background: rgba(245, 158, 11, 0.28); box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.55); }}
   .p2d-spot.selected {{ z-index: 25; border: 2px solid #dc2626; background: rgba(254, 240, 138, 0.34); box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.45); animation: p2dSelPulse 2.2s ease-in-out infinite; }}
   .p2d-label {{ position: absolute; left: 50%; bottom: calc(100% + 4px); transform: translateX(-50%); background: #0f172a; color: #fff; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; white-space: nowrap; pointer-events: none; box-shadow: 0 2px 6px rgba(0,0,0,.35); }}
@@ -1834,8 +1967,10 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
       <button type="button" class="q-pill" data-p2dfilter="OK">OK</button>
       <button type="button" class="q-pill" data-p2dfilter="orphan">Órfãos</button>
       <button type="button" class="q-pill" data-p2dfilter="CABLE">Cabos</button>
+      <button type="button" class="q-pill" data-p2dfilter="SECTION">Cortes/Vistas</button>
       <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);cursor:pointer"><input type="checkbox" id="p2dShowBoxes" checked> Mostrar caixas</label>
       <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);cursor:pointer"><input type="checkbox" id="p2dShowCables" checked> Mostrar cabos</label>
+      <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;color:var(--muted);cursor:pointer"><input type="checkbox" id="p2dShowSections" checked> Mostrar cortes</label>
       <button type="button" class="crumb-back" id="p2dZoomOut" title="Reduzir zoom">−</button>
       <button type="button" class="crumb-back" id="p2dZoomFit" title="Ajustar planta na tela">Ajustar</button>
       <button type="button" class="crumb-back" id="p2dZoomIn" title="Ampliar zoom">+</button>
@@ -1852,6 +1987,8 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#ea580c"></span>Órfão / Layout-Only</span>
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#2563eb"></span>List-Only</span>
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#7c3aed"></span>Cabo / Circuito (LC)</span>
+      <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#d97706"></span>Cabo Órfão (sem LC)</span>
+      <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#0891b2"></span>Corte / Vista</span>
       <span style="display:inline-flex;align-items:center;gap:5px"><span class="g-swatch" style="background:#f59e0b"></span>Busca</span>
       <span class="g-stats" id="p2dStats"></span>
     </div>
@@ -4356,6 +4493,8 @@ const p2dState = {{
   search: "",
   showBoxes: true,
   showCables: true,
+  showSections: true,
+  sectionBack: null,
   tx: 0,
   ty: 0,
   scale: 1,
@@ -4436,10 +4575,14 @@ function renderPlanHotspots() {{
   let html = "";
   spots.forEach((h, idx) => {{
     const isCable = h.kind === "cable" || h.status === "CABLE";
-    if (isCable && !p2dState.showCables && p2dState.filter !== "CABLE") return;
-    if (p2dState.filter === "CABLE" && !isCable) return;
-    if (p2dState.filter === "OK" && (isCable || h.status !== "OK")) return;
-    if (p2dState.filter === "orphan" && (isCable || h.status === "OK")) return;
+    const isOrphanCable = h.kind === "orphan_cable" || h.status === "ORPHAN_CABLE";
+    const isSection = h.kind === "section" || h.status === "SECTION";
+    if (isSection && !p2dState.showSections && p2dState.filter !== "SECTION") return;
+    if ((isCable || isOrphanCable) && !p2dState.showCables && p2dState.filter !== "CABLE" && p2dState.filter !== "orphan") return;
+    if (p2dState.filter === "SECTION" && !isSection) return;
+    if (p2dState.filter === "CABLE" && !(isCable || isOrphanCable)) return;
+    if (p2dState.filter === "OK" && (isCable || isOrphanCable || isSection || h.status !== "OK")) return;
+    if (p2dState.filter === "orphan" && !(isOrphanCable || (!isCable && !isSection && h.status !== "OK"))) return;
     visible++;
     const [nx0, ny0, nx1, ny1] = h.normBbox;
     let xPct = nx0 * 100;
@@ -4453,9 +4596,11 @@ function renderPlanHotspots() {{
     const hPct = Math.max(0, (ny1 - ny0) * 100);
     const isSel = (p2dState.selectedTag === h.tag) && (p2dState.selectedSpotIdx === idx || p2dState.selectedSpotIdx < 0);
     const isMatch = q && matchesQuery(`${{h.tag}} ${{h.meaning || ""}}`, q);
-    const cls = `p2d-spot st-${{esc(h.status || "OK")}}${{isCable ? " spot-CABLE" : ""}}${{isSel ? " selected" : ""}}${{isMatch ? " match" : ""}}`;
+    const extraCls = isCable ? " spot-CABLE" : (isOrphanCable ? " spot-ORPHAN_CABLE" : (isSection ? " spot-SECTION" : ""));
+    const cls = `p2d-spot st-${{esc(h.status || "OK")}}${{extraCls}}${{isSel ? " selected" : ""}}${{isMatch ? " match" : ""}}`;
     const lbl = isSel ? `<span class="p2d-label">${{esc(h.tag)}}</span>` : "";
-    html += `<div class="${{cls}}" data-p2d-idx="${{idx}}" data-p2d-tag="${{esc(h.tag)}}" data-p2d-kind="${{isCable ? "cable" : "inst"}}" title="${{esc(h.tag + (h.meaning ? ' · ' + h.meaning : ''))}}" style="left:${{xPct}}%;top:${{yPct}}%;width:${{wPct}}%;height:${{hPct}}%">${{lbl}}</div>`;
+    const kindStr = h.kind || (isCable ? "cable" : (isOrphanCable ? "orphan_cable" : (isSection ? "section" : "inst")));
+    html += `<div class="${{cls}}" data-p2d-idx="${{idx}}" data-p2d-tag="${{esc(h.tag)}}" data-p2d-kind="${{esc(kindStr)}}" title="${{esc(h.tag + (h.meaning ? ' · ' + h.meaning : ''))}}" style="left:${{xPct}}%;top:${{yPct}}%;width:${{wPct}}%;height:${{hPct}}%">${{lbl}}</div>`;
   }});
   box.innerHTML = html;
   if (stEl) stEl.textContent = `${{visible}} / ${{spots.length}} TAGs clicáveis nesta folha`;
@@ -4476,6 +4621,54 @@ function renderPlanDetail() {{
   if (p2dState.selectedTag) {{
     const spot = (pg.hotspots || []).find((h, i) => h.tag === p2dState.selectedTag && (p2dState.selectedSpotIdx < 0 || i === p2dState.selectedSpotIdx))
       || (pg.hotspots || []).find(h => h.tag === p2dState.selectedTag);
+    const isSectionSel = (p2dState.selectedKind === "section" || (spot && spot.kind === "section"));
+    if (isSectionSel) {{
+      const back = p2dState.sectionBack;
+      const backPage = (back && back.fromPage) || (spot && spot.targetPage) || 1;
+      if (titleEl) titleEl.textContent = `Corte / Vista · ${{p2dState.selectedTag}} (p.${{pg.page}})`;
+      const pdfHref = pdfPageUrl(a.rel_path, a.fileUri, pg.page, (spot && spot.bbox) || "");
+      pane.innerHTML = `
+        <div class="card">
+          <h2><span>${{esc(p2dState.selectedTag)}}</span><span class="badge b-SECTION">CORTE / VISTA</span></h2>
+          <div class="muted">${{esc(a.doc_code)}} · Folha p.${{esc(pg.page)}}</div>
+          <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${{pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg.page)}})</a>` : ""}}
+            <button type="button" class="crumb-back" data-p2d-sec-back="${{esc(backPage)}}">◀ Voltar para p.${{esc(backPage)}}</button>
+            <button type="button" class="crumb-back" data-p2d-clear="1">Visão da Folha</button>
+          </div>
+        </div>`;
+      return;
+    }}
+    const isOrphanCableSel = (p2dState.selectedKind === "orphan_cable" || (spot && spot.kind === "orphan_cable"));
+    if (isOrphanCableSel) {{
+      const oTag = p2dState.selectedTag;
+      if (titleEl) titleEl.textContent = `Circuito Órfão · ${{oTag}}`;
+      const pdfHref = pdfPageUrl(a.rel_path, a.fileUri, pg.page, (spot && spot.bbox) || "");
+      const sheetHits = [];
+      const seenSh = new Set();
+      p2dAreas.forEach(ar => (ar.interactivePages || []).forEach(ip => {{
+        if ((ip.hotspots || []).some(h => h.tag === oTag)) {{
+          const k = `${{ar.rel_path}}::${{ip.page}}`;
+          if (!seenSh.has(k)) {{ seenSh.add(k); sheetHits.push({{ area: ar, page: ip.page }}); }}
+        }}
+      }}));
+      pane.innerHTML = `
+        <div class="card">
+          <h2><span>${{esc(oTag)}}</span><span class="badge b-ORPHAN_CABLE">SEM LC (ÓRFÃO)</span></h2>
+          <div style="margin-top:6px;padding:8px;border-radius:6px;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;font-size:12.5px">Encontrado na planta 2D, porém sem ocorrência nas Listas de Cabos (<code>.xlsx</code>) indexadas.</div>
+          <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${{pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg.page)}})</a>` : ""}}
+            <button type="button" class="crumb-back" data-p2d-clear="1">← Planta</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Plantas onde aparece (${{sheetHits.length}})</h3>
+          <div>${{sheetHits.map(sh =>
+            `<button type="button" class="chip" data-p2d-goto-area="${{esc(sh.area.rel_path)}}" data-p2d-goto-page="${{esc(sh.page)}}" data-p2d-goto-tag="${{esc(oTag)}}" data-p2d-goto-kind="orphan_cable">🗺️ <strong>${{esc(sh.area.doc_code)}}</strong> <span class="muted">p.${{esc(sh.page)}}</span></button>`
+          ).join("")}}</div>
+        </div>`;
+      return;
+    }}
     const isCableSel = (p2dState.selectedKind === "cable" || (spot && spot.kind === "cable") || (!traceByTag.has(p2dState.selectedTag) && cableByTag.has(p2dState.selectedTag)));
     if (isCableSel && cableByTag.has(p2dState.selectedTag)) {{
       const ct = cableByTag.get(p2dState.selectedTag);
@@ -4766,6 +4959,13 @@ function ensurePlan2dInit() {{
       renderPlanHotspots();
     }});
   }}
+  const p2dShowSecEl = document.getElementById("p2dShowSections");
+  if (p2dShowSecEl) {{
+    p2dShowSecEl.addEventListener("change", (e) => {{
+      p2dState.showSections = e.target.checked;
+      renderPlanHotspots();
+    }});
+  }}
 
   const p2dSearchEl = document.getElementById("p2dSearch");
   p2dSearchEl.addEventListener("input", () => {{
@@ -4838,9 +5038,26 @@ function ensurePlan2dInit() {{
     if (p2dState.dragDist <= 4) {{
       const spotEl = e.target.closest(".p2d-spot");
       if (spotEl) {{
+        const sIdx = Number(spotEl.dataset.p2dIdx);
+        const sKind = spotEl.dataset.p2dKind || "inst";
+        const curPg = _curPlanPage();
+        const spotObj = curPg && curPg.hotspots && curPg.hotspots[sIdx];
+        if (sKind === "section" && spotObj && spotObj.targetPage) {{
+          const curArea = _curPlanArea();
+          const tgtIdx = (curArea && curArea.interactivePages || []).findIndex(p => p.page === spotObj.targetPage);
+          if (tgtIdx >= 0) {{
+            p2dState.sectionBack = {{ fromPage: curPg.page, fromNormBbox: spotObj.normBbox, targetPage: spotObj.targetPage, label: spotObj.tag }};
+            p2dState.selectedKind = "section";
+            loadPlanArea(curArea.rel_path, tgtIdx, spotObj.tag);
+            if (spotObj.targetNormBbox) {{
+              setTimeout(() => focusPlanSpot({{ normBbox: spotObj.targetNormBbox }}, 2.0), 60);
+            }}
+            return;
+          }}
+        }}
         p2dState.selectedTag = spotEl.dataset.p2dTag;
-        p2dState.selectedKind = spotEl.dataset.p2dKind || "inst";
-        p2dState.selectedSpotIdx = Number(spotEl.dataset.p2dIdx);
+        p2dState.selectedKind = sKind;
+        p2dState.selectedSpotIdx = sIdx;
         renderPlanHotspots();
         renderPlanDetail();
       }}
@@ -4891,9 +5108,25 @@ function ensurePlan2dInit() {{
       }}
       return;
     }}
+    const secBackBtn = e.target.closest("[data-p2d-sec-back]");
+    if (secBackBtn) {{
+      const backPgNum = Number(secBackBtn.dataset.p2dSecBack || 1);
+      const backInfo = p2dState.sectionBack;
+      const curArea = _curPlanArea();
+      const backIdx = (curArea && curArea.interactivePages || []).findIndex(p => p.page === backPgNum);
+      if (curArea && backIdx >= 0) {{
+        p2dState.sectionBack = null;
+        p2dState.selectedKind = "inst";
+        loadPlanArea(curArea.rel_path, backIdx, null);
+        if (backInfo && backInfo.fromNormBbox) {{
+          setTimeout(() => focusPlanSpot({{ normBbox: backInfo.fromNormBbox }}, 2.0), 60);
+        }}
+      }}
+      return;
+    }}
     const gotoBtn = e.target.closest("[data-p2d-goto-area]");
     if (gotoBtn) {{
-      p2dState.selectedKind = "cable";
+      p2dState.selectedKind = gotoBtn.dataset.p2dGotoKind || "cable";
       openInPlan2d(gotoBtn.dataset.p2dGotoArea, Number(gotoBtn.dataset.p2dGotoPage || 1), gotoBtn.dataset.p2dGotoTag || "");
       return;
     }}

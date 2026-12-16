@@ -1532,8 +1532,59 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertEqual(up_spot["status"], "CABLE")
 
             html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
-            for needle in ("cableTraces", "spot-CABLE", "p2dShowCables"):
+            for needle in ("cableTraces", "spot-CABLE", "p2dShowCables", "spot-SECTION", "spot-ORPHAN_CABLE", "p2dShowSections"):
                 self.assertIn(needle, html_text)
+
+    def test_section_cut_hyperlinks_and_orphan_cable_hotspots(self) -> None:
+        """Section callout 'E' on p.1 links to '%%UCORTE E-E' on p.2; orphan 'CCP1-P1-PE' becomes ORPHAN_CABLE."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "sec_orphan_proj"
+            pdf_path = proj_dir / "04. ELETRICA" / "&CR-E-ZC 7001_Rev.0.pdf"
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            doc = pymupdf.open()
+            p1 = doc.new_page(width=1200, height=800)
+            p1.add_freetext_annot(pymupdf.Rect(100, 100, 130, 125), "E")
+            p1.add_freetext_annot(pymupdf.Rect(200, 200, 310, 220), "CCP1-P1-PE")
+            p2 = doc.new_page(width=1200, height=800)
+            p2.add_freetext_annot(pymupdf.Rect(300, 300, 440, 325), "%%UCORTE E-E")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope=None,
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            area = next(a for a in model["areasSummary"] if a["doc_code"] == "&CR-E-ZC 7001")
+            pg_map = {p["page"]: p["hotspots"] for p in area["interactivePages"]}
+            self.assertIn(1, pg_map)
+            self.assertIn(2, pg_map)
+
+            sec_p1 = next((h for h in pg_map[1] if h.get("kind") == "section" and h["tag"] == "CORTE E-E"), None)
+            self.assertIsNotNone(sec_p1)
+            self.assertEqual(sec_p1["targetPage"], 2)
+
+            sec_p2 = next((h for h in pg_map[2] if h.get("kind") == "section" and h["tag"] == "CORTE E-E"), None)
+            self.assertIsNotNone(sec_p2)
+            self.assertEqual(sec_p2["targetPage"], 1)
+
+            orp_p1 = next((h for h in pg_map[1] if h.get("kind") == "orphan_cable" and h["tag"] == "CCP1-P1-PE"), None)
+            self.assertIsNotNone(orp_p1)
+            self.assertEqual(orp_p1["status"], "ORPHAN_CABLE")
 
 
 if __name__ == "__main__":
