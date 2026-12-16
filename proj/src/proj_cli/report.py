@@ -1815,16 +1815,40 @@ function syncTreeActive() {{
   }});
 }}
 
+const DISC_LABELS = {{
+  J: "J · Instrumentação / SDAI",
+  E: "E · Elétrica",
+  P: "P · Tubulação / Processo",
+  L: "L · Layout / Civil",
+  S: "S · Estrutura",
+  A: "A · Geral / Administrativo",
+}};
+function docDisciplineLabel(code) {{
+  const m = String(code || "").match(/&CR-([A-Z])-/i);
+  if (m) {{
+    const k = m[1].toUpperCase();
+    return DISC_LABELS[k] || `${{k}} · Outros`;
+  }}
+  return "Outros";
+}}
+function areaGroupLabel(a) {{
+  const parts = String(a.rel_path || "").replace(/\\\\/g, "/").split("/").filter(Boolean);
+  const dirs = parts.slice(0, -1);
+  const discSeg = dirs.find(d => /^\\d{2}\\.\\s+/.test(d)) || dirs.find(d => /(ELETRIC|INSTRUMENT|INCEND|TUBUL|CIVIL|ESTRUT|PROCESS|ARQUIT)/i.test(d));
+  return discSeg || docDisciplineLabel(a.doc_code);
+}}
+
 function renderTree() {{
   const tc = document.getElementById("treeContainer");
   const prevScroll = tc.scrollTop;
   const q = document.getElementById("treeSearch").value || "";
+  const searching = Boolean(q.trim());
   const onlyPending = document.getElementById("onlyPending").checked;
-  const detOpen = (key) => (openTreeKeys.has(key) ? "open" : "");
+  const detOpen = (key) => ((searching || openTreeKeys.has(key)) ? "open" : "");
   let shownNodes = 0;
 
-  // 1. Áreas / Plantas
-  let areasHtml = "";
+  // 1. Áreas / Plantas (agrupadas por pasta de disciplina)
+  const areaGroups = new Map();
   let matchedAreas = 0;
   for (const a of areas) {{
     const areaMatches = matchesQuery([a.doc_code, a.doc_title, a.rel_path].join(" "), q);
@@ -1836,8 +1860,10 @@ function renderTree() {{
     if (!visibleTags.length && !(areaMatches && !onlyPending)) continue;
     matchedAreas++;
     shownNodes += visibleTags.length;
+    const grp = areaGroupLabel(a);
+    if (!areaGroups.has(grp)) areaGroups.set(grp, []);
     const aKey = "area:" + a.rel_path;
-    areasHtml += `<details class="area-node" data-tkey="${{esc(aKey)}}" ${{detOpen(aKey)}}>
+    areaGroups.get(grp).push(`<details class="area-node" data-tkey="${{esc(aKey)}}" ${{detOpen(aKey)}}>
       <summary data-select-area="${{esc(a.rel_path)}}">
         <div class="area-top"><span>${{esc(a.doc_code)}}</span><span class="badge b-${{a.orphanCount ? "LAYOUT_ONLY" : "OK"}}">${{a.okCount}} OK / ${{a.orphanCount}} órf.</span></div>
         <div class="area-title" title="${{esc(a.doc_title)}}">${{esc(a.doc_title)}}</div>
@@ -1845,10 +1871,16 @@ function renderTree() {{
       <div>${{visibleTags.map(t => `<button class="node-btn ${{selected.type==='tag'&&selected.id===t.tag?'active':''}}" data-type="tag" data-id="${{esc(t.tag)}}">
         <span class="dot dot-${{esc(t.status)}}"></span><span>${{esc(t.tag)}}</span><span class="node-sub">${{esc(t.meaning)}}</span>
       </button>`).join("")}}</div>
-    </details>`;
+    </details>`);
   }}
+  const areasHtml = Array.from(areaGroups.entries())
+    .sort((a, b) => a[0].localeCompare(b[0], "pt-BR", {{ numeric: true }}))
+    .map(([grp, htmls]) => {{
+      const gKey = "area:grp:" + grp;
+      return `<details class="area-node" data-tkey="${{esc(gKey)}}" ${{detOpen(gKey)}}><summary><div class="area-top"><span>${{esc(grp)}}</span><span class="pill-meta">${{htmls.length}}</span></div></summary><div>${{htmls.join("")}}</div></details>`;
+    }}).join("");
 
-  // 2. Lista de Materiais (Memorial) - 5 buckets
+  // 2. Lista de Materiais (Memorial) - 5 buckets com subpastas por família
   const matchBom = (x) => matchesQuery([x.codigo, x.family || "", x.descricao || "", x.disciplina || "", ...(x.sampleTags || [])].join(" "), q);
   const visBomMiss = bomMissing.filter(matchBom);
   const visBomInScope = onlyPending ? [] : bomCatalog.filter(x => x.status === "USED_IN_SCOPE" && matchBom(x));
@@ -1860,60 +1892,84 @@ function renderTree() {{
   const bomBtn = (key, dotCls, code, subTxt) =>
     `<button class="node-btn ${{selected.type==='bom'&&selected.id===key?'active':''}}" data-type="bom" data-id="${{esc(key)}}"><span class="dot ${{dotCls}}"></span><span>${{valIcon(code)}}${{esc(code)}}</span><span class="node-sub">${{esc(subTxt)}}</span></button>`;
 
+  const renderBomBucketBody = (bucketKey, items, renderItem, forceGroup = false) => {{
+    const byFam = new Map();
+    items.forEach(x => {{
+      const fam = x.family || "Outros";
+      if (!byFam.has(fam)) byFam.set(fam, []);
+      byFam.get(fam).push(x);
+    }});
+    if (!forceGroup && (items.length <= 8 || byFam.size < 2)) {{
+      return items.map(renderItem).join("");
+    }}
+    return Array.from(byFam.entries()).sort((a, b) => b[1].length - a[1].length).map(([fam, list]) => {{
+      const fKey = `bom:${{bucketKey}}:fam:${{fam}}`;
+      return `<details class="area-node" data-tkey="${{esc(fKey)}}" ${{detOpen(fKey)}} style="padding-left:8px"><summary><div class="area-top"><span>${{esc(fam)}}</span><span class="pill-meta">${{list.length}}</span></div></summary><div>${{list.map(renderItem).join("")}}</div></details>`;
+    }}).join("");
+  }};
+
   let bomHtml = "";
   if (visBomMiss.length) {{
     bomHtml += `<details class="area-node" data-tkey="bom:miss" ${{detOpen("bom:miss")}}><summary><div class="area-top"><span>🔴 Ausentes no Memorial (LCs)</span><span class="badge b-HIGH">${{visBomMiss.length}}</span></div></summary><div>` +
-      visBomMiss.map(x => bomBtn("MISSING:" + x.codigo, "dot-HIGH", x.codigo, x.occurrences + "x")).join("") +
+      renderBomBucketBody("miss", visBomMiss, x => bomBtn("MISSING:" + x.codigo, "dot-HIGH", x.codigo, x.occurrences + "x")) +
       `</div></details>`;
   }}
   if (visBomInScope.length) {{
     const scopeLbl = meta.scope && meta.scope !== "ALL" ? meta.scope : "Instrumentação";
     bomHtml += `<details class="area-node" data-tkey="bom:scope" ${{detOpen("bom:scope")}}><summary><div class="area-top"><span>🟢 Em uso no Escopo (${{esc(scopeLbl)}})</span><span class="badge b-OK">${{visBomInScope.length}}</span></div></summary><div>` +
-      visBomInScope.map(x => bomBtn("CAT:" + x.codigo, "dot-OK", x.codigo, x.scopeDocCount + " doc")).join("") +
+      renderBomBucketBody("scope", visBomInScope, x => bomBtn("CAT:" + x.codigo, "dot-OK", x.codigo, x.scopeDocCount + " doc")) +
       `</div></details>`;
   }}
   if (visBomOtherScope.length) {{
     bomHtml += `<details class="area-node" data-tkey="bom:other" ${{detOpen("bom:other")}}><summary><div class="area-top"><span>🔵 Em uso em Outras Disciplinas</span><span class="badge b-LIST_ONLY">${{visBomOtherScope.length}}</span></div></summary><div>` +
-      visBomOtherScope.map(x => bomBtn("CAT:" + x.codigo, "dot-LIST_ONLY", x.codigo, x.otherDocCount + " doc")).join("") +
+      renderBomBucketBody("other", visBomOtherScope, x => bomBtn("CAT:" + x.codigo, "dot-LIST_ONLY", x.codigo, x.otherDocCount + " doc")) +
       `</div></details>`;
   }}
   if (visBomDups.length) {{
     bomHtml += `<details class="area-node" data-tkey="bom:dups" ${{detOpen("bom:dups")}}><summary><div class="area-top"><span>🟡 Duplicados no Memorial</span><span class="badge b-MEDIUM">${{visBomDups.length}}</span></div></summary><div>` +
-      visBomDups.map(x => bomBtn("CAT:" + x.codigo, "dot-MEDIUM", x.codigo, x.duplicateCount + "x")).join("") +
+      renderBomBucketBody("dups", visBomDups, x => bomBtn("CAT:" + x.codigo, "dot-MEDIUM", x.codigo, x.duplicateCount + "x")) +
       `</div></details>`;
   }}
   if (visBomUnused.length) {{
-    const byFam = new Map();
-    visBomUnused.forEach(x => {{
-      const fam = x.family || "Outros";
-      if (!byFam.has(fam)) byFam.set(fam, []);
-      byFam.get(fam).push(x);
-    }});
-    const famHtml = Array.from(byFam.entries()).sort((a, b) => b[1].length - a[1].length).map(([fam, items]) => {{
-      const fKey = "bom:fam:" + fam;
-      return `<details class="area-node" data-tkey="${{esc(fKey)}}" ${{detOpen(fKey)}} style="padding-left:8px"><summary><div class="area-top"><span>${{esc(fam)}}</span><span class="pill-meta">${{items.length}}</span></div></summary><div>` +
-      items.map(x => bomBtn("CAT:" + x.codigo, "dot-SINGLE_DOC", x.codigo, "#" + x.item)).join("") +
+    bomHtml += `<details class="area-node" data-tkey="bom:unused" ${{detOpen("bom:unused")}}><summary><div class="area-top"><span>⚪ Sem ocorrência no Projeto</span><span class="badge b-SINGLE_DOC">${{visBomUnused.length}}</span></div></summary><div>` +
+      renderBomBucketBody("unused", visBomUnused, x => bomBtn("CAT:" + x.codigo, "dot-SINGLE_DOC", x.codigo, "#" + x.item), true) +
       `</div></details>`;
-    }}).join("");
-    bomHtml += `<details class="area-node" data-tkey="bom:unused" ${{detOpen("bom:unused")}}><summary><div class="area-top"><span>⚪ Sem ocorrência no Projeto</span><span class="badge b-SINGLE_DOC">${{visBomUnused.length}}</span></div></summary><div>${{famHtml}}</div></details>`;
   }}
 
-  // 3. Documentos Faltantes
+  // 3. Documentos Faltantes (agrupados por disciplina)
   const visMissDocs = missingRefs.filter(r => matchesQuery([r.docRef, ...(r.citedIn||[])].join(" "), q));
   shownNodes += visMissDocs.length;
-  const missDocsHtml = visMissDocs.map(r =>
-    `<button class="node-btn ${{selected.type==='missing'&&selected.id===r.docRef?'active':''}}" data-type="missing" data-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span><span>${{esc(r.docRef)}}</span><span class="node-sub">${{r.citationCount}} cit.</span></button>`
-  ).join("");
+  const missByDisc = new Map();
+  visMissDocs.forEach(r => {{
+    const grp = docDisciplineLabel(r.docRef);
+    if (!missByDisc.has(grp)) missByDisc.set(grp, []);
+    missByDisc.get(grp).push(r);
+  }});
+  const missDocsHtml = Array.from(missByDisc.entries()).sort((a, b) => b[1].length - a[1].length).map(([grp, list]) => {{
+    const mKey = "miss:grp:" + grp;
+    return `<details class="area-node" data-tkey="${{esc(mKey)}}" ${{detOpen(mKey)}}><summary><div class="area-top"><span>${{esc(grp)}}</span><span class="pill-meta">${{list.length}}</span></div></summary><div>` +
+      list.map(r => `<button class="node-btn ${{selected.type==='missing'&&selected.id===r.docRef?'active':''}}" data-type="missing" data-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span><span>${{esc(r.docRef)}}</span><span class="node-sub">${{r.citationCount}} cit.</span></button>`).join("") +
+      `</div></details>`;
+  }}).join("");
 
-  // 4. Outros TAGs (sem planta)
+  // 4. Outros TAGs (sem planta) agrupados por tipo / significado
   const otherTags = trace.filter(t => !(t.areas && t.areas.length)).filter(t => {{
     if (onlyPending && t.status === "OK") return false;
     return matchesQuery([t.tag, t.meaning].join(" "), q);
   }});
   shownNodes += otherTags.length;
-  const otherTagsHtml = otherTags.map(t =>
-    `<button class="node-btn ${{selected.type==='tag'&&selected.id===t.tag?'active':''}}" data-type="tag" data-id="${{esc(t.tag)}}"><span class="dot dot-${{esc(t.status)}}"></span><span>${{esc(t.tag)}}</span><span class="node-sub">${{esc(t.meaning)}}</span></button>`
-  ).join("");
+  const otherByMeaning = new Map();
+  otherTags.forEach(t => {{
+    const grp = t.meaning || "Outros";
+    if (!otherByMeaning.has(grp)) otherByMeaning.set(grp, []);
+    otherByMeaning.get(grp).push(t);
+  }});
+  const otherTagsHtml = Array.from(otherByMeaning.entries()).sort((a, b) => b[1].length - a[1].length).map(([grp, list]) => {{
+    const oKey = "other:grp:" + grp;
+    return `<details class="area-node" data-tkey="${{esc(oKey)}}" ${{detOpen(oKey)}}><summary><div class="area-top"><span>${{esc(grp)}}</span><span class="pill-meta">${{list.length}}</span></div></summary><div>` +
+      list.map(t => `<button class="node-btn ${{selected.type==='tag'&&selected.id===t.tag?'active':''}}" data-type="tag" data-id="${{esc(t.tag)}}"><span class="dot dot-${{esc(t.status)}}"></span><span>${{esc(t.tag)}}</span><span class="node-sub">${{esc(t.status)}}</span></button>`).join("") +
+      `</div></details>`;
+  }}).join("");
 
   document.getElementById("treeCount").textContent = `${{shownNodes}} itens`;
   tc.innerHTML = `
