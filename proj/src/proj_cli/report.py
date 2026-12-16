@@ -7,6 +7,7 @@ import csv
 import datetime
 import html
 import json
+import math
 import os
 import re
 import sqlite3
@@ -107,6 +108,31 @@ def _build_doc_title_maps(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dic
     for k, v in ld_titles.items():
         doc_title_map[k] = v
     return doc_title_map, by_rel
+
+
+def _resolve_layout_annot_sha(
+    conn: sqlite3.Connection,
+    area_sha: str,
+    doc_code: Optional[str],
+    pages: Optional[int],
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Return (annot_sha, fallback_rel_path, fallback_rev) inheriting SHX annots from prior rev if 0-annot."""
+    cnt = conn.execute(
+        "SELECT COUNT(*) FROM chunks WHERE sha256 = ? AND kind = 'pdf_annot' AND bbox IS NOT NULL",
+        (area_sha,),
+    ).fetchone()[0]
+    if cnt > 0 or not doc_code:
+        return area_sha, None, None
+    row = conn.execute(
+        "SELECT sha256, rel_path, rev_num, pages, annots FROM files "
+        "WHERE ext = '.pdf' AND doc_code = ? AND annots > 0 AND sha256 != ? "
+        "ORDER BY (pages = ?) DESC, rev_num DESC, annots DESC LIMIT 1",
+        (doc_code, area_sha, int(pages or 0)),
+    ).fetchone()
+    if not row:
+        return area_sha, None, None
+    rev_str = str(row["rev_num"]) if row["rev_num"] is not None else "anterior"
+    return row["sha256"], row["rel_path"], rev_str
 
 
 def _discover_catalog_path(
@@ -647,10 +673,12 @@ def build_report_model(
         for rp_batch in _chunked(area_rps):
             ph = ",".join("?" for _ in rp_batch)
             for fr in conn.execute(
-                f"SELECT rel_path, sha256, doc_code FROM files WHERE rel_path IN ({ph})",
+                f"SELECT rel_path, sha256, doc_code, pages FROM files WHERE rel_path IN ({ph})",
                 rp_batch,
             ).fetchall():
-                area_sha_map.setdefault(fr["sha256"], []).append((fr["rel_path"], fr["doc_code"] or os.path.basename(fr["rel_path"])))
+                dc_val = fr["doc_code"] or os.path.basename(fr["rel_path"])
+                annot_sha, _fb_rp, _fb_rev = _resolve_layout_annot_sha(conn, fr["sha256"], fr["doc_code"], fr["pages"])
+                area_sha_map.setdefault(annot_sha, []).append((fr["rel_path"], dc_val))
 
         cable_ev_map: Dict[str, Dict[str, Any]] = {}
         strict_ctok_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./\(\)]{2,28})(?![A-Z0-9\-/])")
@@ -1214,6 +1242,12 @@ def _render_evidence_crops(
             return None
         return [round(nx0_v, 5), round(ny0_v, 5), round(nx1_v, 5), round(ny1_v, 5)]
 
+    trace_by_norm: Dict[str, Dict[str, Any]] = {}
+    for tr in trace_rows:
+        trace_by_norm[normalize_tag_key(tr["tag"])] = tr
+        for al in tr.get("aliases") or []:
+            trace_by_norm[normalize_tag_key(al)] = tr
+
     for area in model.get("areasSummary", []):
         arp = area.get("rel_path", "")
         if not arp.lower().endswith(".pdf"):
@@ -1222,7 +1256,7 @@ def _render_evidence_crops(
         if not os.path.exists(long_path(abs_pdf)):
             continue
         adc = area.get("doc_code") or ""
-        ev_by_page: Dict[int, List[Tuple[str, Dict[str, Any], Dict[str, Any]]]] = {}
+        ev_by_page: Dict[int, List[Tuple[str, Dict[str, Any], Dict[str, Any], bool]]] = {}
         for row in trace_rows:
             for ev in row.get("evidences", []):
                 ev_rp = ev.get("rel_path", "")
@@ -1231,7 +1265,7 @@ def _render_evidence_crops(
                     pg = ev.get("page")
                     bb = ev.get("bbox")
                     if pg and bb:
-                        ev_by_page.setdefault(int(pg), []).append(("inst", row, ev))
+                        ev_by_page.setdefault(int(pg), []).append(("inst", row, ev, False))
         for crow in cable_rows:
             for ev in crow.get("evidences", []):
                 ev_rp = ev.get("rel_path", "")
@@ -1240,55 +1274,100 @@ def _render_evidence_crops(
                     pg = ev.get("page")
                     bb = ev.get("bbox")
                     if pg and bb:
-                        ev_by_page.setdefault(int(pg), []).append(("cable", crow, ev))
+                        ev_by_page.setdefault(int(pg), []).append(("cable", crow, ev, True))
 
-        # Query all pdf_annot chunks of this layout PDF for Section/View hyperlinks & Orphan Cables
+        # Query all pdf_annot chunks (with prior-rev fallback for 0-annot PDFs) for Section/View, Orphan & Fallback TAGs
         extra_spots_by_page: Dict[int, List[Dict[str, Any]]] = {}
         pages_needed_set: Set[int] = set(ev_by_page.keys())
         interactive_pages: List[Dict[str, Any]] = []
         doc = pymupdf.open(long_path(abs_pdf))
+        bbox_doc = doc
         try:
+            annot_sha: Optional[str] = None
+            fb_rel: Optional[str] = None
+            fb_rev: Optional[str] = None
             if conn is not None:
-                frow = conn.execute("SELECT sha256 FROM files WHERE rel_path = ? LIMIT 1", (arp,)).fetchone()
+                frow = conn.execute("SELECT sha256, pages FROM files WHERE rel_path = ? LIMIT 1", (arp,)).fetchone()
                 if frow:
-                    arows = conn.execute(
-                        "SELECT page, bbox, text FROM chunks WHERE sha256 = ? AND kind = 'pdf_annot' AND bbox IS NOT NULL",
-                        (frow["sha256"],),
-                    ).fetchall()
-                    # Step A: Section/View targets (strip AutoCAD %%U underline prefix)
-                    sec_targets: Dict[str, Dict[str, Any]] = {}
-                    for ar in arows:
-                        pno_a = int(ar["page"] or 0)
-                        raw_t = (ar["text"] or "").strip()
-                        if not raw_t or pno_a < 1:
-                            continue
-                        norm_t = re.sub(r"^(?:%%[Uu])+", "", raw_t).strip().upper()
-                        sm = sec_target_re.match(norm_t)
-                        if sm:
-                            kw, ltr = sm.group(1), sm.group(2)
-                            if ltr not in sec_targets:
-                                nb = _bbox_to_norm(doc, pno_a, ar["bbox"])
-                                if nb:
-                                    lbl = f"{kw} {ltr}" if kw == "VISTA" else f"{kw} {ltr}-{ltr}"
-                                    sec_targets[ltr] = {
-                                        "label": lbl,
-                                        "page": pno_a,
-                                        "normBbox": nb,
-                                        "bbox": ar["bbox"],
-                                    }
-                                    pages_needed_set.add(pno_a)
-                    # Step B: Link callout bubbles to targets + back-links
-                    first_callout: Dict[str, Tuple[int, List[float]]] = {}
-                    for ar in arows:
-                        pno_a = int(ar["page"] or 0)
-                        raw_t = (ar["text"] or "").strip()
-                        if not raw_t or pno_a < 1:
-                            continue
-                        norm_t = re.sub(r"^(?:%%[Uu])+", "", raw_t).strip().upper()
-                        if norm_t in sec_targets and pno_a != sec_targets[norm_t]["page"]:
-                            nb = _bbox_to_norm(doc, pno_a, ar["bbox"])
-                            if nb:
+                    annot_sha, fb_rel, fb_rev = _resolve_layout_annot_sha(conn, frow["sha256"], adc, frow["pages"])
+                    if fb_rel:
+                        fb_abs = strip_long_path(os.path.abspath(os.path.join(proj_dir, fb_rel)))
+                        if os.path.exists(long_path(fb_abs)):
+                            bbox_doc = pymupdf.open(long_path(fb_abs))
+                            area["annotFallbackRev"] = fb_rev
+
+                    if annot_sha:
+                        # If inheriting from prior rev, also bring in inst_tag entities from fallback_sha
+                        if fb_rel:
+                            erows = conn.execute(
+                                "SELECT page, bbox, value FROM entities WHERE sha256 = ? AND kind = 'inst_tag' AND bbox IS NOT NULL",
+                                (annot_sha,),
+                            ).fetchall()
+                            for er in erows:
+                                pno_e = int(er["page"] or 0)
+                                val_e = (er["value"] or "").strip().upper()
+                                if not val_e or pno_e < 1 or pno_e > len(doc):
+                                    continue
+                                nb = _bbox_to_norm(bbox_doc, pno_e, er["bbox"])
+                                if not nb:
+                                    continue
+                                tr_match = trace_by_norm.get(normalize_tag_key(val_e))
+                                extra_spots_by_page.setdefault(pno_e, []).append({
+                                    "tag": tr_match["tag"] if tr_match else val_e,
+                                    "kind": "inst",
+                                    "status": tr_match.get("status", "OK") if tr_match else "LAYOUT_ONLY",
+                                    "meaning": tr_match.get("meaning", "") if tr_match else decode_tag_meaning(val_e),
+                                    "normBbox": nb,
+                                    "bbox": er["bbox"],
+                                })
+                                pages_needed_set.add(pno_e)
+
+                        arows = conn.execute(
+                            "SELECT page, bbox, text FROM chunks WHERE sha256 = ? AND kind = 'pdf_annot' AND bbox IS NOT NULL",
+                            (annot_sha,),
+                        ).fetchall()
+                        # Step A: Section/View targets (strip AutoCAD %%U underline prefix)
+                        sec_targets: Dict[str, Dict[str, Any]] = {}
+                        for ar in arows:
+                            pno_a = int(ar["page"] or 0)
+                            raw_t = (ar["text"] or "").strip()
+                            if not raw_t or pno_a < 1 or pno_a > len(doc):
+                                continue
+                            norm_t = re.sub(r"^(?:%%[Uu])+", "", raw_t).strip().upper()
+                            sm = sec_target_re.match(norm_t)
+                            if sm:
+                                kw, ltr = sm.group(1), sm.group(2)
+                                if ltr not in sec_targets:
+                                    nb = _bbox_to_norm(bbox_doc, pno_a, ar["bbox"])
+                                    if nb:
+                                        lbl = f"{kw} {ltr}" if kw == "VISTA" else f"{kw} {ltr}-{ltr}"
+                                        sec_targets[ltr] = {
+                                            "label": lbl,
+                                            "page": pno_a,
+                                            "normBbox": nb,
+                                            "bbox": ar["bbox"],
+                                        }
+                                        pages_needed_set.add(pno_a)
+                        # Step B: Link callout bubbles to targets (cross-page OR same-page with dist >= 0.08) + back-links
+                        first_callout: Dict[str, Tuple[int, List[float]]] = {}
+                        for ar in arows:
+                            pno_a = int(ar["page"] or 0)
+                            raw_t = (ar["text"] or "").strip()
+                            if not raw_t or pno_a < 1 or pno_a > len(doc):
+                                continue
+                            norm_t = re.sub(r"^(?:%%[Uu])+", "", raw_t).strip().upper()
+                            if norm_t in sec_targets:
                                 tgt = sec_targets[norm_t]
+                                nb = _bbox_to_norm(bbox_doc, pno_a, ar["bbox"])
+                                if not nb:
+                                    continue
+                                if pno_a == tgt["page"]:
+                                    cx1 = (nb[0] + nb[2]) / 2.0
+                                    cy1 = (nb[1] + nb[3]) / 2.0
+                                    cx2 = (tgt["normBbox"][0] + tgt["normBbox"][2]) / 2.0
+                                    cy2 = (tgt["normBbox"][1] + tgt["normBbox"][3]) / 2.0
+                                    if math.hypot(cx1 - cx2, cy1 - cy2) < 0.08:
+                                        continue
                                 extra_spots_by_page.setdefault(pno_a, []).append({
                                     "tag": tgt["label"],
                                     "kind": "section",
@@ -1301,45 +1380,45 @@ def _render_evidence_crops(
                                 })
                                 pages_needed_set.add(pno_a)
                                 first_callout.setdefault(norm_t, (pno_a, nb))
-                    for ltr, (c_pg, c_nb) in first_callout.items():
-                        tgt = sec_targets[ltr]
-                        extra_spots_by_page.setdefault(tgt["page"], []).append({
-                            "tag": tgt["label"],
-                            "kind": "section",
-                            "status": "SECTION",
-                            "meaning": f"Voltar para planta (p.{c_pg})",
-                            "normBbox": tgt["normBbox"],
-                            "bbox": tgt["bbox"],
-                            "targetPage": c_pg,
-                            "targetNormBbox": c_nb,
-                        })
-                    # Step C: Orphan electrical circuits (on 2D plan, missing from all LCs)
-                    for ar in arows:
-                        pno_a = int(ar["page"] or 0)
-                        raw_t = (ar["text"] or "").strip().upper()
-                        if not raw_t or pno_a < 1:
-                            continue
-                        toks = set(strict_tok_p2d_re.findall(raw_t))
-                        if len(raw_t) >= 3:
-                            toks.add(raw_t)
-                        for tok in sorted(toks):
-                            if not orphan_cable_re.match(tok):
+                        for ltr, (c_pg, c_nb) in first_callout.items():
+                            tgt = sec_targets[ltr]
+                            extra_spots_by_page.setdefault(tgt["page"], []).append({
+                                "tag": tgt["label"],
+                                "kind": "section",
+                                "status": "SECTION",
+                                "meaning": f"Voltar para planta (p.{c_pg})",
+                                "normBbox": tgt["normBbox"],
+                                "bbox": tgt["bbox"],
+                                "targetPage": c_pg,
+                                "targetNormBbox": c_nb,
+                            })
+                        # Step C: Orphan electrical/instrumentation circuits (on 2D plan, missing from all LCs)
+                        for ar in arows:
+                            pno_a = int(ar["page"] or 0)
+                            raw_t = (ar["text"] or "").strip().upper()
+                            if not raw_t or pno_a < 1 or pno_a > len(doc):
                                 continue
-                            if tok in known_tags_upper or tok.replace("-", "") in known_tags_upper:
-                                continue
-                            nb = _bbox_to_norm(doc, pno_a, ar["bbox"])
-                            if nb:
-                                extra_spots_by_page.setdefault(pno_a, []).append({
-                                    "tag": tok,
-                                    "kind": "orphan_cable",
-                                    "status": "ORPHAN_CABLE",
-                                    "meaning": "Circuito na planta (ausente nas LCs .xlsx)",
-                                    "normBbox": nb,
-                                    "bbox": ar["bbox"],
-                                })
-                                pages_needed_set.add(pno_a)
+                            toks = set(strict_tok_p2d_re.findall(raw_t))
+                            if len(raw_t) >= 3:
+                                toks.add(raw_t)
+                            for tok in sorted(toks):
+                                if not orphan_cable_re.match(tok):
+                                    continue
+                                if tok in known_tags_upper or tok.replace("-", "") in known_tags_upper:
+                                    continue
+                                nb = _bbox_to_norm(bbox_doc, pno_a, ar["bbox"])
+                                if nb:
+                                    extra_spots_by_page.setdefault(pno_a, []).append({
+                                        "tag": tok,
+                                        "kind": "orphan_cable",
+                                        "status": "ORPHAN_CABLE",
+                                        "meaning": "Circuito na planta (ausente nas LCs .xlsx)",
+                                        "normBbox": nb,
+                                        "bbox": ar["bbox"],
+                                    })
+                                    pages_needed_set.add(pno_a)
 
-            pages_needed = sorted(pages_needed_set) if pages_needed_set else [1]
+            pages_needed = sorted(p for p in pages_needed_set if 1 <= p <= len(doc)) or [1]
             for pno in pages_needed:
                 if pno < 1 or pno > len(doc):
                     continue
@@ -1348,8 +1427,9 @@ def _render_evidence_crops(
                     continue
                 hotspots: List[Dict[str, Any]] = []
                 seen_spots: Set[Tuple[str, float, float]] = set()
-                for hkind, row, ev in ev_by_page.get(pno, []):
-                    nb = _bbox_to_norm(doc, pno, str(ev["bbox"]))
+                for hkind, row, ev, use_fb in ev_by_page.get(pno, []):
+                    src_doc = bbox_doc if use_fb else doc
+                    nb = _bbox_to_norm(src_doc, pno, str(ev["bbox"]))
                     if not nb:
                         continue
                     dedup_k = (row["tag"], round((nb[0] + nb[2]) / 2.0, 3), round((nb[1] + nb[3]) / 2.0, 3))
@@ -1387,6 +1467,8 @@ def _render_evidence_crops(
                     "hotspots": hotspots,
                 })
         finally:
+            if bbox_doc is not doc:
+                bbox_doc.close()
             doc.close()
         if interactive_pages:
             area["interactivePages"] = interactive_pages
@@ -4661,7 +4743,9 @@ function renderPlanDetail() {{
     const isSectionSel = (p2dState.selectedKind === "section" || (spot && spot.kind === "section"));
     if (isSectionSel) {{
       const back = p2dState.sectionBack;
-      const backPage = (back && back.fromPage) || (spot && spot.targetPage) || 1;
+      const backPage = (back && back.fromPage) || (spot && spot.targetPage) || pg.page;
+      const isSamePage = backPage === pg.page;
+      const backLabel = isSamePage ? "◀ Voltar ao corte" : `◀ Voltar para p.${{backPage}}`;
       if (titleEl) titleEl.textContent = `Corte / Vista · ${{p2dState.selectedTag}} (p.${{pg.page}})`;
       const pdfHref = pdfPageUrl(a.rel_path, a.fileUri, pg.page, (spot && spot.bbox) || "");
       pane.innerHTML = `
@@ -4670,7 +4754,7 @@ function renderPlanDetail() {{
           <div class="muted">${{esc(a.doc_code)}} · Folha p.${{esc(pg.page)}}</div>
           <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             ${{pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg.page)}})</a>` : ""}}
-            <button type="button" class="crumb-back" data-p2d-sec-back="${{esc(backPage)}}">◀ Voltar para p.${{esc(backPage)}}</button>
+            <button type="button" class="crumb-back" data-p2d-sec-back="${{esc(backPage)}}">${{esc(backLabel)}}</button>
             <button type="button" class="crumb-back" data-p2d-clear="1">Visão da Folha</button>
           </div>
         </div>`;
@@ -4810,11 +4894,15 @@ function renderPlanDetail() {{
   if (titleEl) titleEl.textContent = `Planta 2D · ${{a.doc_code}} (p.${{pg.page}})`;
   const citedMissing = missingRefs.filter(r => (r.citedIn || []).includes(a.rel_path));
   const spots = pg.hotspots || [];
+  const fbBanner = a.annotFallbackRev
+    ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#eff6ff;border:1px solid #93c5fd;color:#1e40af;font-size:11.5px">ℹ️ Hotspots herdados da Rev. ${{esc(a.annotFallbackRev)}} (Rev. atual plotada sem texto SHX)</div>`
+    : "";
   pane.innerHTML = `
     <div class="card">
       <h2><span>${{esc(a.doc_code)}}</span>${{openBtn(a.rel_path, a.fileUri, resolveAbsPath(a), "Abrir PDF da Planta", "btn-link", pg.page, true)}}</h2>
       <div><strong>${{esc(a.doc_title)}}</strong></div>
       <div class="muted" style="margin-top:4px">Folha p.${{esc(pg.page)}} · ${{spots.length}} TAG(s) clicáveis</div>
+      ${{fbBanner}}
     </div>
     ${{citedMissing.length ? `<div class="card"><h3>Documentos Faltantes Citados (${{citedMissing.length}})</h3><div>${{citedMissing.map(r =>
       `<button type="button" class="chip" data-p2d-jump="missing" data-p2d-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span>${{esc(r.docRef)}}</button>`
@@ -5086,9 +5174,17 @@ function ensurePlan2dInit() {{
           if (tgtIdx >= 0) {{
             p2dState.sectionBack = {{ fromPage: curPg.page, fromNormBbox: spotObj.normBbox, targetPage: spotObj.targetPage, label: spotObj.tag }};
             p2dState.selectedKind = "section";
-            loadPlanArea(curArea.rel_path, tgtIdx, spotObj.tag);
-            if (spotObj.targetNormBbox) {{
-              setTimeout(() => focusPlanSpot({{ normBbox: spotObj.targetNormBbox }}, 2.0), 60);
+            if (tgtIdx === p2dState.pageIdx) {{
+              p2dState.selectedTag = spotObj.tag;
+              p2dState.selectedSpotIdx = -1;
+              renderPlanHotspots();
+              renderPlanDetail();
+              if (spotObj.targetNormBbox) focusPlanSpot({{ normBbox: spotObj.targetNormBbox }}, 2.2);
+            }} else {{
+              loadPlanArea(curArea.rel_path, tgtIdx, spotObj.tag);
+              if (spotObj.targetNormBbox) {{
+                setTimeout(() => focusPlanSpot({{ normBbox: spotObj.targetNormBbox }}, 2.0), 60);
+              }}
             }}
             return;
           }}
@@ -5155,9 +5251,17 @@ function ensurePlan2dInit() {{
       if (curArea && backIdx >= 0) {{
         p2dState.sectionBack = null;
         p2dState.selectedKind = "inst";
-        loadPlanArea(curArea.rel_path, backIdx, null);
-        if (backInfo && backInfo.fromNormBbox) {{
-          setTimeout(() => focusPlanSpot({{ normBbox: backInfo.fromNormBbox }}, 2.0), 60);
+        if (backIdx === p2dState.pageIdx) {{
+          p2dState.selectedTag = null;
+          p2dState.selectedSpotIdx = -1;
+          renderPlanHotspots();
+          renderPlanDetail();
+          if (backInfo && backInfo.fromNormBbox) focusPlanSpot({{ normBbox: backInfo.fromNormBbox }}, 2.0);
+        }} else {{
+          loadPlanArea(curArea.rel_path, backIdx, null);
+          if (backInfo && backInfo.fromNormBbox) {{
+            setTimeout(() => focusPlanSpot({{ normBbox: backInfo.fromNormBbox }}, 2.0), 60);
+          }}
         }}
       }}
       return;

@@ -1655,6 +1655,67 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertIn("CFO-P2-A2", spots)
             self.assertEqual(spots["CFO-P2-A2"]["kind"], "orphan_cable")
 
+    def test_zero_annot_latest_pdf_inherits_prior_rev_and_same_page_section(self) -> None:
+        """0-annot Rev 2.0 inherits SHX hotspots from Rev 1.0; same-page section callout links on p.1."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "fallback_sec_proj"
+            # Cable List for UP3-25
+            _make_xlsx(
+                proj_dir / "05. INSTRUMENTACAO" / "&CR-J-LC 8003_Rev.0.xlsx",
+                {"UP": [["CIRC.", "COD. ENG"], ["UP3-25", "CMEPR34"]]},
+            )
+            # Rev 1.0 (EMISSAO-A) WITH SHX annots: inst_tag, cable, and same-page section cut
+            p_old = proj_dir / "05. INSTRUMENTACAO" / "EMISSAO-A" / "&CR-J-ZC 8003 (PT)_1.0.pdf"
+            p_old.parent.mkdir(parents=True, exist_ok=True)
+            doc1 = pymupdf.open()
+            pg1 = doc1.new_page(width=1200, height=800)
+            pg1.add_freetext_annot(pymupdf.Rect(100, 100, 180, 120), "PT-8305")
+            pg1.add_freetext_annot(pymupdf.Rect(200, 100, 280, 120), "UP3-25")
+            pg1.add_freetext_annot(pymupdf.Rect(100, 200, 130, 225), "B")
+            pg1.add_freetext_annot(pymupdf.Rect(800, 600, 960, 625), "%%UCORTE B-B")
+            doc1.save(str(p_old))
+            doc1.close()
+
+            # Rev 2.0 (EMISSAO-B, latest) plotted with PDFSHX=0 -> ZERO annots!
+            p_new = proj_dir / "05. INSTRUMENTACAO" / "EMISSAO-B" / "&CR-J-ZC 8003 (PT)_2.0.pdf"
+            p_new.parent.mkdir(parents=True, exist_ok=True)
+            doc2 = pymupdf.open()
+            doc2.new_page(width=1200, height=800)
+            doc2.save(str(p_new))
+            doc2.close()
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope=None,
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            area = next(a for a in model["areasSummary"] if a["doc_code"] == "&CR-J-ZC 8003")
+            self.assertIn("EMISSAO-B", area["rel_path"])
+            self.assertEqual(area.get("annotFallbackRev"), "1.0")
+
+            spots = area["interactivePages"][0]["hotspots"]
+            tags = {h["tag"]: h for h in spots}
+            self.assertIn("PT-8305", tags)
+            self.assertIn("UP3-25", tags)
+            self.assertEqual(tags["UP3-25"]["kind"], "cable")
+            sec_spots = [h for h in spots if h.get("kind") == "section" and h["tag"] == "CORTE B-B"]
+            self.assertGreaterEqual(len(sec_spots), 1)
+            self.assertEqual(sec_spots[0]["targetPage"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
