@@ -1,0 +1,1306 @@
+"""Unit tests for proj-cli (offline, synthetic TemporaryDirectory fixtures only)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Dict, List
+from unittest.mock import patch
+from xml.sax.saxutils import escape
+
+import pymupdf
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from proj_cli.area import trace_area  # noqa: E402
+from proj_cli.bom import _extract_lc_codes_from_xlsx, audit_bom, classify_material_family, parse_memorial  # noqa: E402
+from proj_cli.cli import main as cli_main  # noqa: E402
+from proj_cli.db import connect_db, index_project  # noqa: E402
+from proj_cli.extractors import extract_pdf  # noqa: E402
+from proj_cli.paths import long_path, parse_doc_metadata, strip_long_path  # noqa: E402
+from proj_cli.profiles import (  # noqa: E402
+    classify_doc_role,
+    decode_tag_meaning,
+    detect_profile,
+    extract_doc_title,
+    load_profile,
+    normalize_tag_key,
+)
+from proj_cli.quantities import (  # noqa: E402
+    aggregate_quantities,
+    extract_lc_quantities_from_xlsx,
+    extract_quant_xlsx_quantities,
+    extract_typical_quantities_from_annots,
+)
+from proj_cli.report import _match_code_strict, build_report_model, generate_report  # noqa: E402
+from proj_cli.server import create_report_server, is_path_allowed, resolve_report_target  # noqa: E402
+
+
+def _col_name(idx: int) -> str:
+    name = ""
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        name = chr(65 + rem) + name
+    return name
+
+
+def _make_xlsx(path: Path, sheets: Dict[str, List[List[str]]]) -> None:
+    """Create a minimal valid .xlsx zip archive using inline strings."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sheet_names = list(sheets.keys())
+
+    content_types_overrides = "".join(
+        f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        for i in range(1, len(sheet_names) + 1)
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        f"{content_types_overrides}"
+        "</Types>"
+    )
+
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+
+    wb_sheets = "".join(
+        f'<sheet name="{escape(name)}" sheetId="{i}" r:id="rId{i}"/>'
+        for i, name in enumerate(sheet_names, start=1)
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f"<sheets>{wb_sheets}</sheets>"
+        "</workbook>"
+    )
+
+    wb_rels_items = "".join(
+        f'<Relationship Id="rId{i}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        f'Target="worksheets/sheet{i}.xml"/>'
+        for i in range(1, len(sheet_names) + 1)
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f"{wb_rels_items}"
+        "</Relationships>"
+    )
+
+    with zipfile.ZipFile(long_path(path), "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", root_rels)
+        z.writestr("xl/workbook.xml", workbook)
+        z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        for i, sname in enumerate(sheet_names, start=1):
+            rows_xml = []
+            for rnum, row in enumerate(sheets[sname], start=1):
+                cells_xml = []
+                for cidx, val in enumerate(row):
+                    if val == "":
+                        continue
+                    cref = f"{_col_name(cidx)}{rnum}"
+                    cells_xml.append(
+                        f'<c r="{cref}" t="inlineStr"><is><t>{escape(val)}</t></is></c>'
+                    )
+                rows_xml.append(f'<row r="{rnum}">{"".join(cells_xml)}</row>')
+            ws_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(rows_xml)}</sheetData>'
+                "</worksheet>"
+            )
+            z.writestr(f"xl/worksheets/sheet{i}.xml", ws_xml)
+
+
+def _make_pdf(path: Path, pages: List[str], annots_page1: List[str] | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = pymupdf.open()
+    try:
+        for i, text in enumerate(pages):
+            page = doc.new_page(width=600, height=400)
+            page.insert_text((40, 60), text, fontsize=11)
+            if i == 0 and annots_page1:
+                for j, atxt in enumerate(annots_page1):
+                    rect = pymupdf.Rect(40, 120 + j * 30, 260, 140 + j * 30)
+                    page.add_freetext_annot(rect, atxt)
+        doc.save(long_path(path))
+    finally:
+        doc.close()
+
+
+def _run_cli(argv: List[str]) -> tuple[int, Dict]:
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli_main(argv)
+    return rc, json.loads(buf.getvalue().strip())
+
+
+class TestPaths(unittest.TestCase):
+    def test_parse_doc_metadata_revisions_and_old(self) -> None:
+        m_a = parse_doc_metadata(r"01 - Docs\EMISSAO-A\&CR-J-ZC 8003_Rev.0.pdf")
+        m_b = parse_doc_metadata(r"01 - Docs\EMISSAO-B\Recebidos_OneDrive\&CR-J-ZC 8003_Rev.1.pdf")
+        m_old = parse_doc_metadata(r"01 - Docs\_old\&CR-J-ZC 8003_Rev.2.pdf")
+
+        self.assertEqual(m_a["doc_code"], "&CR-J-ZC 8003")
+        self.assertEqual(m_a["emissao"], "EMISSAO-A")
+        self.assertEqual(m_a["emissao_rank"], 10)
+        self.assertEqual(m_a["rev_num"], 0.0)
+        self.assertEqual(m_a["is_old"], 0)
+
+        self.assertEqual(m_b["emissao"], "EMISSAO-B")
+        self.assertEqual(m_b["emissao_rank"], 20)
+        self.assertEqual(m_b["rev_num"], 1.0)
+        self.assertEqual(m_b["source_rank"], 3)
+        self.assertGreater(m_b["emissao_rank"], m_a["emissao_rank"])
+
+        self.assertEqual(m_old["rev_num"], 2.0)
+        self.assertEqual(m_old["is_old"], 1)
+
+    def test_long_path_and_strip_roundtrip(self) -> None:
+        raw = os.path.abspath("sample_dir/sub_file.pdf")
+        lp = long_path(raw)
+        if os.name == "nt":
+            self.assertTrue(lp.startswith("\\\\?\\"))
+        self.assertEqual(strip_long_path(lp), raw)
+        self.assertEqual(strip_long_path("\\\\?\\UNC\\server\\share\\file.pdf"), "\\\\server\\share\\file.pdf")
+
+
+class TestBomAndDittoScopeFiltering(unittest.TestCase):
+    def test_ditto_scope_and_boilerplate_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            memorial = root / "&CR-E-LB 7002_Rev.0.xlsx"
+            _make_xlsx(
+                memorial,
+                {
+                    "CAPA": [["Memorial Cover"]],
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Instrumentação", "CBL-001", "Cabo instrumentacao 1 par 1.5mm2"],
+                        ["2", "Elétrica", "CBL-002", "Cabo potencia 3x4mm2"],
+                    ],
+                },
+            )
+
+            lc = root / "INSTRUMENTACAO" / "&CR-J-LC 8001_Rev.0.xlsx"
+            _make_xlsx(
+                lc,
+                {
+                    "Cabos": [
+                        ["TAG", "COD. ENG."],
+                        ["PIT-101", "CBL-001"],
+                        ["PIT-102", '"'],
+                        ["PIT-103", "”"],
+                        ["FIT-201", "CBL-999"],
+                        ["FIT-202", '""'],
+                        ["SKID-01", "BY SKID SUPPLIER"],
+                        ["SKID-02", '"'],
+                        ["CON-01", "Site Contractor"],
+                        ["PNL-01", "BY PANEL SUPPLIER"],
+                        ["INS-01", "INSTRUMENT SUPPLIER"],
+                        ["VEN-01", "BY VENDOR"],
+                        ["CLI-01", "Client"],
+                        ["LND-01", "LINDE"],
+                        ["ARA-01", "arauco"],
+                        ["B-01", "IFC"],
+                        ["B-02", "IFQ"],
+                        ["B-03", "ISSUE"],
+                        ["B-04", "GRAND TOTAL"],
+                        ["B-05", "TOTAL"],
+                        ["B-06", "SUBTOTAL"],
+                        ["B-07", "-"],
+                        ["B-08", "---"],
+                        ["B-09", "N/A"],
+                        ["B-10", "NA"],
+                        ["B-11", "TBD"],
+                        ["B-12", "REV"],
+                        ["B-13", "SHEET"],
+                    ]
+                },
+            )
+
+            counts, samples, scope_labels = _extract_lc_codes_from_xlsx(str(lc))
+            self.assertEqual(counts, {"CBL-001": 3, "CBL-999": 2})
+            self.assertEqual(samples["CBL-001"], ["PIT-101", "PIT-102", "PIT-103"])
+            self.assertEqual(
+                scope_labels,
+                {
+                    "BY SKID SUPPLIER": 2,
+                    "SITE CONTRACTOR": 1,
+                    "BY PANEL SUPPLIER": 1,
+                    "INSTRUMENT SUPPLIER": 1,
+                    "BY VENDOR": 1,
+                    "CLIENT": 1,
+                    "LINDE": 1,
+                    "ARAUCO": 1,
+                },
+            )
+
+            # End-to-end: bom parse, index_project, bom audit (API + CLI)
+            parsed = parse_memorial(str(memorial))
+            self.assertEqual(parsed["totalItems"], 2)
+            self.assertEqual(parsed["uniqueCodes"], 2)
+
+            db_path = root / ".proj-index.sqlite"
+            index_project(str(root), str(db_path), workers=1)
+
+            conn = connect_db(str(db_path))
+            try:
+                audit = audit_bom(conn, str(memorial))
+            finally:
+                conn.close()
+
+            self.assertEqual(audit["summary"]["lcCodesMatchedInMemorial"], 1)
+            self.assertEqual(audit["summary"]["lcCodesMissingFromMemorial"], 1)
+            self.assertEqual(audit["matchedInLCs"][0]["codigo"], "CBL-001")
+            self.assertEqual(audit["matchedInLCs"][0]["occurrences"], 3)
+            self.assertEqual(audit["missingFromMemorial"][0]["codigo"], "CBL-999")
+            self.assertEqual(audit["missingFromMemorial"][0]["occurrences"], 2)
+            self.assertEqual(audit["scopeLabels"]["BY SKID SUPPLIER"], 2)
+            self.assertEqual(audit["scopeLabels"]["LINDE"], 1)
+
+            rc_bp, out_bp = _run_cli(["bom", "parse", str(memorial), "--filter", "CBL-002"])
+            self.assertEqual(rc_bp, 0)
+            self.assertEqual(out_bp["data"]["filteredCount"], 1)
+
+            rc_ba, out_ba = _run_cli(["bom", "audit", str(memorial), "--dir", str(root)])
+            self.assertEqual(rc_ba, 0)
+            self.assertIn("scopeLabels", out_ba["data"])
+            self.assertEqual(out_ba["data"]["summary"]["lcCodesMissingFromMemorial"], 1)
+
+
+class TestIndexSearchTagAndArea(unittest.TestCase):
+    def test_index_dedup_latest_search_tag_and_area(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Revision A (older) and _old (highest rev number, but ignored as obsolete)
+            zc_a = root / "EMISSAO-A" / "&CR-J-ZC 8003_Rev.0.pdf"
+            _make_pdf(zc_a, ["Old layout PIT-101"])
+
+            zc_old = root / "_old" / "&CR-J-ZC 8003_Rev.9.pdf"
+            _make_pdf(zc_old, ["Obsolete layout PIT-101"])
+
+            # Latest revision B (with SHX-like annotation + missing doc ref &CR-J-LB 8001 + existing &CR-J-LC 8001)
+            zc_b = root / "EMISSAO-B" / "Recebidos_OneDrive" / "&CR-J-ZC 8003_Rev.1.pdf"
+            _make_pdf(
+                zc_b,
+                ["Area 8003 Layout See &CR-J-LC 8001 and &CR-J-LB 8001"],
+                annots_page1=["PIT-101", "CSUV101A", "JB-6550"],
+            )
+
+            # Exact byte-for-byte duplicate mirror of zc_b under a different path (tests sha256 dedup)
+            zc_dup = root / "Mirror" / "&CR-J-ZC 8003_Rev.1.pdf"
+            zc_dup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(zc_b, zc_dup)
+
+            # Cable list LC 8001 referencing PIT-101 and CSUV101A
+            lc_8001 = root / "EMISSAO-B" / "&CR-J-LC 8001_Rev.0.xlsx"
+            _make_xlsx(
+                lc_8001,
+                {
+                    "Lista": [
+                        ["TAG", "CABO", "COD. ENG."],
+                        ["PIT-101", "CSUV101A", "CBL-001"],
+                        ["JB-6550", "MCSP8003A", "CBL-002"],
+                    ]
+                },
+            )
+
+            db_path = root / ".proj-index.sqlite"
+            stats = index_project(str(root), str(db_path), workers=1)
+
+            # 5 files total, 4 unique hashes (zc_b == zc_dup)
+            self.assertEqual(stats["totalFiles"], 5)
+            self.assertEqual(stats["uniqueHashes"], 4)
+            # Only 2 latest files: zc_b (Recebidos_OneDrive beats Mirror) and lc_8001
+            self.assertEqual(stats["latestFiles"], 2)
+
+            # Verify search finds latest and respects --all-revs
+            rc_s1, out_s1 = _run_cli(["search", "Obsolete layout", "--dir", str(root)])
+            self.assertEqual(rc_s1, 0)
+            self.assertEqual(out_s1["data"]["shown"], 0)
+
+            rc_s2, out_s2 = _run_cli(["search", "Obsolete layout", "--dir", str(root), "--all-revs"])
+            self.assertEqual(rc_s2, 0)
+            self.assertEqual(out_s2["data"]["shown"], 1)
+
+            # Verify tag cross-doc trace for PIT-101
+            rc_t, out_t = _run_cli(["tag", "PIT-101", "--dir", str(root)])
+            self.assertEqual(rc_t, 0)
+            self.assertEqual(out_t["data"]["filesMatched"], 2)
+
+            # Verify trace_area API + missing doc_ref detection
+            conn = connect_db(str(db_path))
+            try:
+                res = trace_area(conn, "8003")
+                fallback = trace_area(conn, "PIT-101")
+            finally:
+                conn.close()
+
+            self.assertEqual(res["matchedBy"], "path_or_doc_code")
+            self.assertEqual(res["summary"]["matchedFilesCount"], 1)
+            self.assertEqual(res["matchedFiles"][0]["doc_code"], "&CR-J-ZC 8003")
+
+            tags_by_name = {t["tag"]: t for t in res["tags"]}
+            self.assertIn("PIT-101", tags_by_name)
+            self.assertIn("CSUV101A", tags_by_name)
+            self.assertIn("JB-6550", tags_by_name)
+            self.assertEqual(tags_by_name["PIT-101"]["otherDocCount"], 1)
+            self.assertEqual(tags_by_name["PIT-101"]["otherDocs"][0]["doc_code"], "&CR-J-LC 8001")
+
+            self.assertIn("&CR-J-LB 8001", res["missingDocRefs"])
+            refs_by_code = {d["docRef"]: d for d in res["docRefs"]}
+            self.assertTrue(refs_by_code["&CR-J-LC 8001"]["present"])
+            self.assertEqual(len(refs_by_code["&CR-J-LC 8001"]["latestFiles"]), 1)
+            self.assertFalse(refs_by_code["&CR-J-LB 8001"]["present"])
+            self.assertEqual(refs_by_code["&CR-J-LB 8001"]["latestFiles"], [])
+
+            # Fallback entity match when target doesn't match path/doc_code
+            self.assertEqual(fallback["matchedBy"], "entity")
+            self.assertEqual(fallback["summary"]["matchedFilesCount"], 2)
+
+            # Verify CLI `proj area`
+            rc_a, out_a = _run_cli(["area", "8003", "--dir", str(root), "--latest", "--limit", "50"])
+            self.assertEqual(rc_a, 0)
+            self.assertEqual(out_a["verb"], "area")
+            self.assertIn("&CR-J-LB 8001", out_a["data"]["missingDocRefs"])
+
+
+class TestProfilesAndReport(unittest.TestCase):
+    def test_classify_doc_role_and_detect_profile(self) -> None:
+        linde = load_profile("linde")
+        generic = load_profile("generic")
+
+        self.assertEqual(classify_doc_role("01/&CR-E-LB 7002_Rev.0.xlsm", "&CR-E-LB 7002", ".xlsm", linde), "catalog")
+        self.assertEqual(classify_doc_role("02/Lista de Materiais.xlsx", None, ".xlsx", generic), "catalog")
+        self.assertEqual(classify_doc_role("02/&CR-J-LC 8001.xlsx", "&CR-J-LC 8001", ".xlsx", linde), "cable_list")
+        self.assertEqual(classify_doc_role("02/Planta_Baixa_Area1.pdf", None, ".pdf", generic), "layout")
+        self.assertEqual(classify_doc_role("02/&CR-J-ZC 8003.pdf", "&CR-J-ZC 8003", ".pdf", linde), "layout")
+        self.assertEqual(classify_doc_role("02/&CR-J-ZH 8005.pdf", "&CR-J-ZH 8005", ".pdf", linde), "typical")
+        self.assertEqual(classify_doc_role("02/&CR-P-FP 1001_PID.pdf", "&CR-P-FP 1001", ".pdf", linde), "pid")
+        self.assertEqual(classify_doc_role("05/Folha de Dados PT.pdf", None, ".pdf", generic), "datasheet")
+        self.assertEqual(classify_doc_role("03/Cotacao_SOV_Rev0.xlsx", None, ".xlsx", generic), "quotation")
+        self.assertEqual(classify_doc_role("02/&CR-E-SD 7001 Memorial Descritivo.pdf", "&CR-E-SD 7001", ".pdf", linde), "spec")
+        # Portuguese "bomba" (pump) must NOT match \bbom\b catalog keyword
+        self.assertEqual(classify_doc_role("05/Manual_Bomba_Centrifuga.pdf", None, ".pdf", generic), "datasheet")
+        self.assertEqual(classify_doc_role("06/Foto_Campo_01.pdf", None, ".pdf", generic), "other")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "test.sqlite"
+            conn = connect_db(str(db_path))
+            try:
+                self.assertEqual(detect_profile(conn), "generic")
+                for i in range(3):
+                    conn.execute(
+                        "INSERT INTO files(rel_path, ext, size, mtime, sha256, doc_code) VALUES (?,?,?,?,?,?)",
+                        (f"f{i}.pdf", ".pdf", 10, 1.0, f"sha{i}", f"&CR-J-ZC 800{i}"),
+                    )
+                conn.commit()
+                self.assertEqual(detect_profile(conn), "linde")
+
+                # Custom JSON profile loading
+                prof_file = root / "custom_profile.json"
+                prof_file.write_text(
+                    json.dumps({"name": "custom-plant", "roleKeywords": {"pid": ["fluxo_custom"]}}),
+                    encoding="utf-8",
+                )
+                custom = load_profile(str(prof_file), conn)
+                self.assertEqual(custom["name"], "custom-plant")
+                self.assertEqual(classify_doc_role("drawings/fluxo_custom_01.pdf", None, ".pdf", custom), "pid")
+            finally:
+                conn.close()
+
+    def test_build_model_and_generate_all_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Memorial (catalog)
+            mem = root / "01 - Docs" / "&CR-E-LB 7002_Rev.0.xlsx"
+            _make_xlsx(
+                mem,
+                {
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Instrumentação", "CBL-001", "Cabo 1 par 1.5mm2"],
+                        ["2", "Instrumentação", "CBL-001", "Duplicado proposital"],
+                        ["3", "Instrumentação", "CBL-UNUSED", "Cabo reserva nao usado"],
+                    ]
+                },
+            )
+            # 2. Cable list (LC)
+            lc = root / "02 - Inst" / "&CR-J-LC 8001_Rev.0.xlsx"
+            _make_xlsx(
+                lc,
+                {
+                    "Cabos": [
+                        ["TAG", "COD. ENG."],
+                        ["PIT-101", "CBL-001"],
+                        ["PIT-102", '"'],
+                        ["FIT-201", "CBL-MISSING"],
+                        ["SKID-01", "BY SKID SUPPLIER"],
+                    ]
+                },
+            )
+            # 3. Layout (ZC) citing existing &CR-J-LC 8001, missing &CR-J-ZK 8009, and orphan tag TIT-999
+            zc = root / "02 - Inst" / "&CR-J-ZC 8003_Rev.0.pdf"
+            _make_pdf(zc, ["Planta Inst See &CR-J-LC 8001 and &CR-J-ZK 8009 PIT-101 TIT-999"])
+            # 4. Typical (ZH) linking PIT-101
+            zh = root / "02 - Inst" / "&CR-J-ZH 8005_Rev.0.pdf"
+            _make_pdf(zh, ["Tipico montagem PIT-101"])
+
+            db_path = root / ".proj-index.sqlite"
+            index_project(str(root), str(db_path), workers=1)
+
+            conn = connect_db(str(db_path))
+            try:
+                model = build_report_model(conn, profile_name="auto", scope="02 - Inst")
+                self.assertEqual(model["meta"]["profileUsed"], "linde")
+                self.assertEqual(model["catalogAudit"]["summary"]["lcCodesMatchedInMemorial"], 1)
+                self.assertEqual(model["catalogAudit"]["summary"]["lcCodesMissingFromMemorial"], 1)
+                self.assertEqual(model["inventory"]["missingDocRefs"][0]["docRef"], "&CR-J-ZK 8009")
+
+                trace_by_tag = {t["tag"]: t for t in model["traceMatrix"]}
+                self.assertEqual(trace_by_tag["PIT-101"]["status"], "OK")
+                self.assertEqual(trace_by_tag["TIT-999"]["status"], "LAYOUT_ONLY")
+
+                severities = [f["severity"] for f in model["findings"]]
+                self.assertIn("CRITICAL", severities)
+                self.assertIn("HIGH", severities)
+                self.assertIn("MEDIUM", severities)
+                self.assertIn("INFO", severities)
+
+                out_dir = root / "out_reports"
+                res = generate_report(conn, str(out_dir), formats=("md", "csv", "html", "json"), scope="02 - Inst")
+                self.assertEqual(len(res["writtenFiles"]), 8)
+            finally:
+                conn.close()
+
+            # Verify all 8 files exist & contain expected content
+            expected_files = [
+                "report_model.json",
+                "report.md",
+                "trace_matrix.csv",
+                "bom_audit.csv",
+                "findings.csv",
+                "bom_full_validation.csv",
+                "bom_quantified.csv",
+                "report.html",
+            ]
+            for fn in expected_files:
+                fp = out_dir / fn
+                self.assertTrue(fp.is_file(), f"Missing generated file: {fn}")
+
+            # Verify UTF-8 BOM on CSVs for Excel PT-BR compatibility
+            for csv_name in (
+                "trace_matrix.csv",
+                "bom_audit.csv",
+                "findings.csv",
+                "bom_full_validation.csv",
+                "bom_quantified.csv",
+            ):
+                raw_bytes = (out_dir / csv_name).read_bytes()
+                self.assertTrue(raw_bytes.startswith(b"\xef\xbb\xbf"), f"{csv_name} missing UTF-8 BOM")
+
+            md_text = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("CBL-MISSING", md_text)
+            self.assertIn("&CR-J-ZK 8009", md_text)
+            self.assertIn("BY SKID SUPPLIER", md_text)
+
+            html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn('id="report-data"', html_text)
+            self.assertIn("CBL-MISSING", html_text)
+            self.assertNotIn("https://", html_text)
+
+            # Verify CLI `proj report <dir>` with default out-dir
+            rc_rep, out_rep = _run_cli(["report", str(root), "--scope", "02 - Inst"])
+            self.assertEqual(rc_rep, 0)
+            self.assertEqual(out_rep["verb"], "report")
+            self.assertEqual(out_rep["data"]["profileUsed"], "linde")
+            self.assertTrue((root / ".proj-reports" / "02_-_Inst" / "report.html").is_file())
+
+    def test_tag_normalization_isa_decode_doc_title_and_with_crops(self) -> None:
+        self.assertEqual(normalize_tag_key("ES-8307"), "ES8307")
+        self.assertEqual(normalize_tag_key(" es_8307 "), "ES8307")
+        self.assertEqual(decode_tag_meaning("FIT-101"), "Transmissor Indicador de Vazão")
+        self.assertEqual(decode_tag_meaning("PIT-202"), "Transmissor de Pressão")
+        self.assertEqual(decode_tag_meaning("ES-8307"), "Eletrocentro / Subestação / Trafo")
+        self.assertEqual(decode_tag_meaning("XV-301"), "Válvula")
+        self.assertEqual(decode_tag_meaning("UNKNOWN99"), "Instrumento / Equipamento")
+
+        self.assertEqual(
+            extract_doc_title(
+                r"02\&CR-J-ZC 8005_Rev.0 - PLANTA INSTRUMENTAÇÃO 611 VAPORIZADORES O2.pdf",
+                "&CR-J-ZC 8005",
+            ),
+            "PLANTA INSTRUMENTAÇÃO 611 VAPORIZADORES O2",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Older copy has descriptive title; latest copy omits it -> docTitleMap must preserve it
+            zc_old = root / "_old" / "&CR-J-ZC 8005_Rev.0 - PLANTA INSTRUMENTAÇÃO 611 VAPORIZADORES O2.pdf"
+            _make_pdf(zc_old, ["Old rev"])
+
+            zc_latest = root / "EMISSAO-B" / "&CR-J-ZC 8005_Rev.1.pdf"
+            _make_pdf(zc_latest, ["Area 8005"], annots_page1=["ES-8307", "FIT-501"])
+
+            lc = root / "EMISSAO-B" / "&CR-J-LC 8005_Rev.0.xlsx"
+            _make_xlsx(lc, {"Cabos": [["TAG", "COD. ENG."], ["ES8307", "CBL-001"]]})
+
+            db_path = root / ".proj-index.sqlite"
+            index_project(str(root), str(db_path), workers=1)
+
+            out_dir = root / "rep_crops"
+            conn = connect_db(str(db_path))
+            try:
+                res = generate_report(conn, str(out_dir), formats=("json", "html"), with_crops=True, max_crops=10)
+            finally:
+                conn.close()
+
+            self.assertGreaterEqual(res["cropsGenerated"], 2)
+            model = json.loads((out_dir / "report_model.json").read_text(encoding="utf-8"))
+            self.assertEqual(model["areasSummary"][0]["doc_title"], "PLANTA INSTRUMENTAÇÃO 611 VAPORIZADORES O2")
+
+            trace_by_tag = {t["tag"]: t for t in model["traceMatrix"]}
+            self.assertIn("ES-8307", trace_by_tag)
+            self.assertNotIn("ES8307", trace_by_tag)
+            es = trace_by_tag["ES-8307"]
+            self.assertEqual(es["aliases"], ["ES-8307", "ES8307"])
+            self.assertEqual(es["status"], "OK")
+            self.assertEqual(es["meaning"], "Eletrocentro / Subestação / Trafo")
+            self.assertTrue(any(ev.get("cropRelPath") for ev in es["evidences"]))
+            self.assertTrue(any(ev.get("fileUri", "").startswith("file:///") for ev in es["evidences"]))
+
+            for ev in es["evidences"]:
+                if ev.get("cropRelPath"):
+                    self.assertTrue((out_dir / ev["cropRelPath"]).is_file())
+
+            html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("treeContainer", html_text)
+            self.assertIn("lightbox", html_text)
+            self.assertIn("rightPane", html_text)
+            self.assertNotIn("https://", html_text)
+
+    def test_anti_double_counting_and_full_bom_validation(self) -> None:
+        self.assertEqual(classify_material_family("Condulete tipo LL 3/4"), "Conduletes")
+        self.assertEqual(classify_material_family("Prensa-cabo M20 Ex-e"), "Caixas e Prensa-cabos")
+        self.assertEqual(classify_material_family("Eletroduto aco galvanizado 1 pol"), "Eletrodutos")
+        self.assertEqual(classify_material_family("Cabo de instrumentacao 1 par"), "Cabos e Condutores")
+        self.assertEqual(classify_material_family("Suporte tipo U para perfilado"), "Suportes e Abraçadeiras")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Memorial with used-in-scope, used-in-other-scope, and truly unused items
+            mem = root / "01 - Docs" / "&CR-E-LB 7002_Rev.0.xlsx"
+            _make_xlsx(
+                mem,
+                {
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Instrumentação", "CBL-001", "Cabo instrumentacao 1P 1.5mm2"],
+                        ["2", "Instrumentação", "COND-002", "Condulete tipo C 3/4"],
+                        ["3", "Elétrica", "ELT-003", "Eletroduto aco carbono 2 pol"],
+                        ["4", "Instrumentação", "SUP-999", "Suporte especial inox"],
+                    ]
+                },
+            )
+
+            # 2. LC workbook with BOTH LC_Planilhada (consolidated) and SK-1601 (detail)
+            # Must extract ONLY from LC_Planilhada so CBL-001 counts as 1, not 2!
+            lc = root / "02 - Inst" / "&CR-J-LC 8001_Rev.0.xlsx"
+            _make_xlsx(
+                lc,
+                {
+                    "LC_Planilhada": [
+                        ["TAG", "COD. ENG."],
+                        ["PIT-101", "CBL-001"],
+                        ["PIT-102", "CBL-MISS"],
+                    ],
+                    "SK-1601": [
+                        ["TAG", "COD. ENG."],
+                        ["PIT-101", "CBL-001"],
+                        ["PIT-102", "CBL-MISS"],
+                    ],
+                },
+            )
+            counts, _, _ = _extract_lc_codes_from_xlsx(str(lc))
+            self.assertEqual(counts, {"CBL-001": 1, "CBL-MISS": 1})
+
+            # 3. Two layouts in scope (causing overlapLayouts for PIT-101) + Eletrica doc mentioning ELT-003
+            zc_a = root / "02 - Inst" / "&CR-J-ZC 8003_Rev.0.pdf"
+            _make_pdf(zc_a, ["Planta 8003 PIT-101 COND-002"])
+            zc_b = root / "02 - Inst" / "&CR-J-ZC 8005_Rev.0.pdf"
+            _make_pdf(zc_b, ["Planta 8005 PIT-101"])
+            elec = root / "03 - Eletrica" / "&CR-E-ZA 6001_Rev.0.pdf"
+            _make_pdf(elec, ["Planta Eletrica ELT-003"])
+
+            db_path = root / ".proj-index.sqlite"
+            index_project(str(root), str(db_path), workers=1)
+
+            conn = connect_db(str(db_path))
+            try:
+                # Simulate a .dwg index entry for the SAME doc_code &CR-J-ZC 8003 with same chunks/entities
+                pdf_row = conn.execute("SELECT sha256 FROM files WHERE doc_code='&CR-J-ZC 8003'").fetchone()
+                dwg_sha = "dwg_fake_sha_8003"
+                conn.execute(
+                    "INSERT INTO files(rel_path, ext, size, mtime, sha256, doc_code, rev, rev_num, is_old, is_latest, status) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (r"02 - Inst\&CR-J-ZC 8003_Rev.0.dwg", ".dwg", 100, 1.0, dwg_sha, "&CR-J-ZC 8003", "0", 0.0, 0, 1, "ok"),
+                )
+                conn.execute(
+                    "INSERT INTO chunks(sha256, kind, location, text) VALUES (?,?,?,?)",
+                    (dwg_sha, "dwg_text", "Model", "Planta 8003 PIT-101 COND-002"),
+                )
+                conn.execute(
+                    "INSERT INTO entities(sha256, kind, value, location) VALUES (?,?,?,?)",
+                    (dwg_sha, "inst_tag", "PIT-101", "Model"),
+                )
+                conn.commit()
+
+                model = build_report_model(conn, profile_name="linde", scope="02 - Inst")
+                cat_by_code = {c["codigo"]: c for c in model["catalogAudit"]["catalogItems"]}
+                # COND-002 appears in .pdf + .dwg of &CR-J-ZC 8003 -> must count as 1 unique doc!
+                self.assertEqual(cat_by_code["COND-002"]["status"], "USED_IN_SCOPE")
+                self.assertEqual(cat_by_code["COND-002"]["scopeDocCount"], 1)
+                self.assertEqual(cat_by_code["ELT-003"]["status"], "USED_OTHER_SCOPE")
+                self.assertEqual(cat_by_code["ELT-003"]["otherDocCount"], 1)
+                self.assertEqual(cat_by_code["SUP-999"]["status"], "UNUSED")
+
+                trace_by_tag = {t["tag"]: t for t in model["traceMatrix"]}
+                pit = trace_by_tag["PIT-101"]
+                # PIT-101 is in ZC 8003 (.pdf + .dwg = 1 doc), ZC 8005 (1 doc), LC 8001 (1 doc) -> 3 unique docs!
+                self.assertEqual(pit["docCount"], 3)
+                self.assertEqual(pit["overlapLayouts"], ["&CR-J-ZC 8003", "&CR-J-ZC 8005"])
+
+                out_dir = root / "full_rep"
+                generate_report(conn, str(out_dir), formats=("csv", "html", "json"), scope="02 - Inst")
+            finally:
+                conn.close()
+
+            full_csv = (out_dir / "bom_full_validation.csv").read_text(encoding="utf-8-sig")
+            self.assertIn("MISSING_FROM_MEMORIAL", full_csv)
+            self.assertIn("CBL-MISS", full_csv)
+            self.assertIn("USED_IN_SCOPE", full_csv)
+            self.assertIn("USED_OTHER_SCOPE", full_csv)
+            self.assertIn("UNUSED", full_csv)
+            self.assertIn("SUP-999", full_csv)
+
+            html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("Exportar Validação CSV", html_text)
+            self.assertIn("localStorage", html_text)
+            self.assertIn("Sobreposição:", html_text)
+            self.assertIn("Sem ocorrência no Projeto", html_text)
+
+    def test_quantities_lc_multicable_dedup_and_rotated_zh_typical(self) -> None:
+        # 1. Rotated 90° typical PDF annotations (exact &CR-J-ZH 8006 layout)
+        def _box(x: float, y: float) -> str:
+            return f"{x-5:.1f},{y-5:.1f},{x+5:.1f},{y+5:.1f}"
+
+        zh_annots = [
+            # Headers along x ≈ 296
+            {"bbox": _box(296, 74), "text": "ITEM"},
+            {"bbox": _box(296, 118), "text": "DIMENSÃO"},
+            {"bbox": _box(296, 267), "text": "DESCRIÇÃO"},
+            {"bbox": _box(296, 413), "text": "CODIGO SAP"},
+            {"bbox": _box(296, 497), "text": "CODIGO"},
+            {"bbox": _box(296, 548), "text": "QTD. TOTAL"},
+            # Row 1 along x ≈ 315 (+ duplicate SHX annot near same coords)
+            {"bbox": _box(315, 74), "text": "1"},
+            {"bbox": _box(315, 267), "text": "Uniao reta macho 1/2 NPT"},
+            {"bbox": _box(315, 413), "text": "10004567"},
+            {"bbox": _box(315, 497), "text": "EFRM1"},
+            {"bbox": _box(315, 548), "text": "25 Pçs"},
+            {"bbox": _box(316, 498), "text": "EFRM1"},
+            {"bbox": _box(316, 549), "text": "25 Pçs"},
+            # Row 2 along x ≈ 333
+            {"bbox": _box(333, 74), "text": "2"},
+            {"bbox": _box(333, 267), "text": "Tubo inox 1/2 OD"},
+            {"bbox": _box(333, 413), "text": "10009999"},
+            {"bbox": _box(333, 497), "text": "T2"},
+            {"bbox": _box(333, 548), "text": "10,5 m"},
+        ]
+        zh_entries = extract_typical_quantities_from_annots(
+            zh_annots,
+            page=2,
+            page_title="TÍPICOS PARA TRANSMISSORES",
+            doc_code="&CR-J-ZH 8006",
+            rel_path=r"02 - Inst\&CR-J-ZH 8006_Rev.2.pdf",
+        )
+        self.assertEqual(len(zh_entries), 2)
+        by_zh = {e["codigo"]: e for e in zh_entries}
+        self.assertEqual(by_zh["EFRM1"]["qty"], 25.0)
+        self.assertEqual(by_zh["EFRM1"]["unit"], "Pçs")
+        self.assertIn("SAP 10004567", by_zh["EFRM1"]["detail"])
+        self.assertEqual(by_zh["T2"]["qty"], 10.5)
+        self.assertEqual(by_zh["T2"]["unit"], "m")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem = root / "01 - Docs" / "&CR-E-LB 7002_Rev.0.xlsx"
+            _make_xlsx(
+                mem,
+                {
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Instrumentação", "CBL-1P", "Cabo 1 par blindado 1.5mm2"],
+                        ["2", "Instrumentação", "MC-8P", "Multicabo 8 pares blindado 1.5mm2"],
+                        ["3", "Instrumentação", "EFRM1", "Uniao reta macho 1/2 NPT inox"],
+                    ]
+                },
+            )
+
+            # LC with consolidated LC_Planilhada + detail sheet; repeated TAG_MULTI must count ONCE!
+            lc = root / "02 - Inst" / "&CR-J-LC 8001_Rev.0.xlsx"
+            _make_xlsx(
+                lc,
+                {
+                    "LC_Planilhada": [
+                        ["TAG", "TAG_CABO", "COD. ENG", "COMP", "BOBINA_CABO", "FORM.", "TAG_MULTI", "COD.ENG_MULTI", "COMP_MULTI", "BOBINA_MULTI", "FORM_MULTI"],
+                        ["PIT-101", "C-101", "CBL-1P", "45,5", "SITE CONSTRUCTOR", "1x2x1.5", "MCBP-01", "MC-8P", "120", "CLIENT", "8x2x1.5"],
+                        ["PIT-102", "C-102", '"', "30", "SITE CONSTRUCTOR", "1x2x1.5", "MCBP-01", '"', "120", "CLIENT", "8x2x1.5"],
+                        ["PIT-103", "C-103", "CBL-NEW", "15", "BY SKID SUPPLIER", "1x2x1.5", "MCBP-01", "MC-8P", "120", "CLIENT", "8x2x1.5"],
+                        # Duplicate TAG_CABO C-101 must also be ignored
+                        ["PIT-101B", "C-101", "CBL-1P", "45,5", "SITE CONSTRUCTOR", "1x2x1.5", "-", "-", "-", "-", "-"],
+                    ],
+                    "SK-1601": [
+                        ["TAG", "TAG_CABO", "COD. ENG", "COMP", "BOBINA_CABO"],
+                        ["PIT-101", "C-101", "CBL-1P", "45,5", "SITE CONSTRUCTOR"],
+                    ],
+                },
+            )
+
+            lc_q = extract_lc_quantities_from_xlsx(str(lc), doc_code="&CR-J-LC 8001", rel_path=r"02 - Inst\&CR-J-LC 8001_Rev.0.xlsx")
+            lc_by_code = {e["codigo"]: e for e in lc_q}
+            self.assertEqual(lc_by_code["CBL-1P"]["qty"], 75.5)  # 45.5 + 30 (dup C-101 ignored, SK-1601 ignored)
+            self.assertEqual(lc_by_code["MC-8P"]["qty"], 120.0)  # 120 summed ONCE for 3 rows of MCBP-01!
+            self.assertEqual(lc_by_code["CBL-NEW"]["qty"], 15.0)
+            self.assertEqual(lc_by_code["CBL-NEW"]["scope"], "BY SKID SUPPLIER")
+
+            # Add rotated ZH typical PDF into SQLite chunks and run full report generation
+            zh_pdf = root / "02 - Inst" / "&CR-J-ZH 8006_Rev.2.pdf"
+            _make_pdf(zh_pdf, ["Capa", "TÍPICOS PARA TRANSMISSORES"])
+
+            db_path = root / ".proj-index.sqlite"
+            index_project(str(root), str(db_path), workers=1)
+
+            conn = connect_db(str(db_path))
+            try:
+                zh_sha = conn.execute("SELECT sha256 FROM files WHERE doc_code='&CR-J-ZH 8006'").fetchone()["sha256"]
+                for an in zh_annots:
+                    conn.execute(
+                        "INSERT INTO chunks(sha256, kind, location, page, bbox, text) VALUES (?,?,?,?,?,?)",
+                        (zh_sha, "pdf_annot", "p.2:annot", 2, an["bbox"], an["text"]),
+                    )
+                conn.commit()
+
+                model = build_report_model(conn, profile_name="linde", scope="02 - Inst")
+                q_by_code = {r["codigo"]: r for r in model["quantifiedBom"]}
+                self.assertEqual(q_by_code["CBL-1P"]["totalQty"], 75.5)
+                self.assertEqual(q_by_code["CBL-1P"]["unit"], "m")
+                self.assertEqual(q_by_code["CBL-1P"]["status"], "QUANTIFICADO")
+                self.assertEqual(q_by_code["MC-8P"]["totalQty"], 120.0)
+                self.assertEqual(q_by_code["EFRM1"]["totalQty"], 25.0)
+                self.assertEqual(q_by_code["EFRM1"]["unit"], "Pçs")
+                self.assertEqual(q_by_code["CBL-NEW"]["status"], "QUANTIFICADO_SEM_MEMORIAL")
+                self.assertEqual(q_by_code["T2"]["status"], "QUANTIFICADO_SEM_MEMORIAL")
+
+                out_dir = root / "q_rep"
+                generate_report(conn, str(out_dir), formats=("csv", "html", "json"), scope="02 - Inst")
+            finally:
+                conn.close()
+
+            q_csv = (out_dir / "bom_quantified.csv").read_text(encoding="utf-8-sig")
+            self.assertIn("ITEM,AGRUPAMENTO,COD_ENG,DESCRICAO,QTD_TOTAL,UNIDADE", q_csv)
+            self.assertIn("MC-8P", q_csv)
+            self.assertIn("120.0", q_csv)
+            self.assertIn("EFRM1", q_csv)
+            self.assertIn("QUANTIFICADO_SEM_MEMORIAL", q_csv)
+
+            html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("Lista de Materiais (7002 + Quantidades)", html_text)
+            self.assertIn("Exportar Lista Quantificada (CSV)", html_text)
+            self.assertIn("bom7002View", html_text)
+
+    def test_source_c_quant_xlsx_bom_crops_and_sortable_resizable_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Memorial
+            mem = root / "01 - Docs" / "&CR-E-LB 7002_Rev.0.xlsx"
+            _make_xlsx(
+                mem,
+                {
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Elétrica", "L1-3T", "Leito para cabos pesado 300mm"],
+                        ["2", "Instrumentação", "EL6", "Condulete tipo EL 1 pol"],
+                    ]
+                },
+            )
+
+            # 2. Source C: Leitos & Eletrocalhas workbook with area sheets 611, 612 + TOTAL summary sheet
+            # TOTAL must be skipped! L1-3T sums across 611 + 612; blank-ITEM rows get synthesized codes.
+            tray_xlsx = root / "02 - Inst" / "208 - LEITOS_E_ELETROCALHAS_Rev.0.xlsx"
+            _make_xlsx(
+                tray_xlsx,
+                {
+                    "611": [
+                        ["ITEM", "DESCRIÇÃO", "Largura", "Altura", "QTD", "UND", "FORNECEDOR"],
+                        ["L1-3T", "Leito para cabos pesado", "300", "100", "18", "br", "SITE CONSTRUCTOR"],
+                        ["", "Eletrocalha Lisa", "200", "100", "24", "br", "SITE CONSTRUCTOR"],
+                        ["", "Parafuso Lentilha", "", "", "100", "un", "SITE CONSTRUCTOR"],
+                    ],
+                    "612": [
+                        ["ITEM", "DESCRIÇÃO", "Largura", "Altura", "QTD", "UND", "FORNECEDOR"],
+                        ["L1-3T", "Leito para cabos pesado", "300", "100", "12", "br", "SITE CONSTRUCTOR"],
+                        ["1", "Eletrocalha Lisa", "200", "100", "6", "br", "SITE CONSTRUCTOR"],
+                    ],
+                    "TOTAL": [
+                        ["ITEM", "DESCRIÇÃO", "Largura", "Altura", "QTD", "UND", "FORNECEDOR"],
+                        ["L1-3T", "Leito para cabos pesado", "300", "100", "30", "br", "SITE CONSTRUCTOR"],
+                        ["", "Eletrocalha Lisa", "200", "100", "30", "br", "SITE CONSTRUCTOR"],
+                    ],
+                },
+            )
+            q_entries = extract_quant_xlsx_quantities(
+                str(tray_xlsx),
+                rel_path=r"02 - Inst\208 - LEITOS_E_ELETROCALHAS_Rev.0.xlsx",
+            )
+            self.assertEqual(sum(e["qty"] for e in q_entries if e["codigo"] == "L1-3T"), 30.0)
+            synth_codes = {e["codigo"] for e in q_entries}
+            self.assertIn("ELETROCALHA-LISA-200X100", synth_codes)
+            self.assertIn("PARAFUSO-LENTILHA", synth_codes)
+            self.assertEqual(sum(e["qty"] for e in q_entries if e["codigo"] == "ELETROCALHA-LISA-200X100"), 30.0)
+            self.assertTrue(all("TOTAL" not in e["location"] for e in q_entries))
+
+            # 3. Typical PDF with SHX annot for EL6 and rotated table for DR2 -> must produce BOM item crops!
+            zh_pdf = root / "02 - Inst" / "&CR-J-ZH 8006_Rev.2.pdf"
+            _make_pdf(
+                zh_pdf,
+                ["Capa", "TÍPICOS PARA TRANSMISSORES"],
+                annots_page1=["EL6"],
+            )
+
+            db_path = root / ".proj-index.sqlite"
+            index_project(str(root), str(db_path), workers=1)
+
+            conn = connect_db(str(db_path))
+            try:
+                zh_sha = conn.execute("SELECT sha256 FROM files WHERE doc_code='&CR-J-ZH 8006'").fetchone()["sha256"]
+                # Add rotated table annotations on page 1 (or page 2) for DR2
+                def _box(x: float, y: float) -> str:
+                    return f"{x-5:.1f},{y-5:.1f},{x+5:.1f},{y+5:.1f}"
+
+                for txt, bx in [
+                    ("CODIGO", _box(296, 200)),
+                    ("QTD. TOTAL", _box(296, 260)),
+                    ("DR2", _box(315, 200)),
+                    ("12 Pçs", _box(315, 260)),
+                ]:
+                    conn.execute(
+                        "INSERT INTO chunks(sha256, kind, location, page, bbox, text) VALUES (?,?,?,?,?,?)",
+                        (zh_sha, "pdf_annot", "p.2:annot", 2, bx, txt),
+                    )
+                conn.commit()
+
+                out_dir = root / "full_rep_crops"
+                res = generate_report(
+                    conn,
+                    str(out_dir),
+                    formats=("json", "html", "csv"),
+                    profile_name="linde",
+                    scope="02 - Inst",
+                    with_crops=True,
+                    max_crops=20,
+                )
+            finally:
+                conn.close()
+
+            self.assertGreaterEqual(res["cropsGenerated"], 1)
+            model = json.loads((out_dir / "report_model.json").read_text(encoding="utf-8"))
+            q_by_code = {r["codigo"]: r for r in model["quantifiedBom"]}
+            self.assertEqual(q_by_code["L1-3T"]["totalQty"], 30.0)
+            self.assertEqual(q_by_code["ELETROCALHA-LISA-200X100"]["totalQty"], 30.0)
+            self.assertEqual(q_by_code["DR2"]["totalQty"], 12.0)
+            # Verify BOM items received visual crops
+            self.assertTrue(len(q_by_code["DR2"]["crops"]) >= 1)
+            self.assertTrue((out_dir / q_by_code["DR2"]["crops"][0]["cropRelPath"]).is_file())
+            self.assertTrue(len(q_by_code["EL6"]["crops"]) >= 1)
+            self.assertTrue((out_dir / q_by_code["EL6"]["crops"][0]["cropRelPath"]).is_file())
+
+            html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+            self.assertIn("col-resizer", html_text)
+            self.assertIn("data-sort-key", html_text)
+            self.assertIn("data-sub-sort", html_text)
+            self.assertIn("Evidências Visuais do Projeto", html_text)
+            self.assertIn("bomSplitter", html_text)
+            self.assertIn("expSplitLeft", html_text)
+            self.assertIn("expSplitRight", html_text)
+            self.assertIn("data-open-path", html_text)
+
+    def test_strict_bom_crop_matching_and_server_open_security(self) -> None:
+        # 1. Strict token-boundary matching rules
+        self.assertEqual(_match_code_strict("CS", "CS"), 0)
+        self.assertEqual(_match_code_strict("CS", "2X CS 100"), 1)
+        self.assertIsNone(_match_code_strict("CS", "CS150B"))
+        self.assertIsNone(_match_code_strict("CS", "CS300B"))
+        self.assertIsNone(_match_code_strict("CS", "CS-CR800-1"))
+        self.assertIsNone(_match_code_strict("CE", "ELETROCENTRO"))
+        self.assertIsNone(_match_code_strict("CE", "CEPR10"))
+        self.assertIsNone(_match_code_strict("T2", "PT2"))
+        self.assertIsNone(_match_code_strict("T2", "T200"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "project"
+            proj_dir.mkdir()
+            outside_file = root / "secret_outside.txt"
+            outside_file.write_text("do not open", encoding="utf-8")
+
+            mem = proj_dir / "01 - Docs" / "&CR-E-LB 7002_Rev.0.xlsx"
+            _make_xlsx(
+                mem,
+                {
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Instrumentação", "CS", "Condulete CS 3/4"],
+                        ["2", "Instrumentação", "CE", "Cabo especial CE"],
+                        ["3", "Instrumentação", "DR2", "Dreno DR2 inox"],
+                    ]
+                },
+            )
+            pdf = proj_dir / "02 - Inst" / "&CR-J-ZH 8006_Rev.0.pdf"
+            _make_pdf(
+                pdf,
+                ["Capa"],
+                annots_page1=["CS150B", "ELETROCENTRO", "CEPR10", "CS-CR800-1", "DR2"],
+            )
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+
+            rep_dir = proj_dir / ".proj-reports" / "inst"
+            crops_dir = rep_dir / "crops"
+            crops_dir.mkdir(parents=True)
+            stale_png = crops_dir / "999_STALE_p1.png"
+            stale_png.write_bytes(b"stale")
+
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope="02 - Inst",
+                    with_crops=True,
+                    max_crops=20,
+                )
+            finally:
+                conn.close()
+
+            # Stale crop must be cleaned, DR2 gets crop, CS and CE get ZERO false-positive crops
+            self.assertFalse(stale_png.exists())
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            q_by_code = {r["codigo"]: r for r in model["quantifiedBom"]}
+            self.assertEqual(len(q_by_code["CS"]["crops"]), 0)
+            self.assertEqual(len(q_by_code["CE"]["crops"]), 0)
+            self.assertEqual(len(q_by_code["DR2"]["crops"]), 1)
+
+            # 2. Server boundary check + HTTP GET & POST /api/open
+            self.assertTrue(is_path_allowed(str(mem), [str(rep_dir), str(proj_dir)]))
+            self.assertFalse(is_path_allowed(str(outside_file), [str(rep_dir), str(proj_dir)]))
+
+            srv = create_report_server(str(rep_dir), "report.html", str(proj_dir), port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/report.html") as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = resp.read().decode("utf-8")
+                    self.assertIn("bomSplitter", body)
+
+                # Allowed path inside projectDir -> 200
+                with patch("proj_cli.server.open_native_file") as mock_open:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/open",
+                        data=json.dumps({"path": str(mem)}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        self.assertEqual(resp.status, 200)
+                        res_json = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(res_json["ok"])
+                        mock_open.assert_called_once()
+
+                # Outside path -> 403 Forbidden
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/open",
+                    data=json.dumps({"path": str(outside_file)}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_bad)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_rotated_pdf_crop_contrast_red_box_and_project_file_route(self) -> None:
+        """Rotated PDF crops map via rotation_matrix, boost faint CAD gray, draw red box, and serve inline."""
+        import re
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "project"
+            outside_file = root / "secret.pdf"
+            outside_file.write_bytes(b"%PDF-1.4\nsecret")
+
+            # Build rotated (270 deg) PDF with faint gray CAD strokes + annotation for ET-8305
+            pdf_rel = "02 - Inst/&CR-J-ZA 9240.001_Rev.0.pdf"
+            pdf_path = proj_dir / pdf_rel
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            doc = pymupdf.open()
+            page = doc.new_page(width=1684, height=2384)
+            page.set_rotation(270)
+            # Draw faint CAD XREF light gray patch (RGB 240, 240, 240) at rotated coordinates
+            rot_target = pymupdf.Rect(538.0, 1256.0, 580.0, 1278.0)
+            faint = 240.0 / 255.0
+            page.draw_rect(
+                pymupdf.Rect(520.0, 1240.0, 600.0, 1295.0),
+                color=(faint, faint, faint),
+                fill=(faint, faint, faint),
+            )
+            page.add_freetext_annot(rot_target, "(ET-8305)", fontsize=10)
+            doc.save(str(pdf_path))
+            doc.close()
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+
+            rep_dir = proj_dir / ".proj-reports" / "rot_test"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope="02 - Inst",
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            et_row = next((r for r in model["traceMatrix"] if r["tag"] == "ET-8305"), None)
+            self.assertIsNotNone(et_row)
+            crop_ev = next((e for e in et_row["evidences"] if e.get("cropRelPath")), None)
+            self.assertIsNotNone(crop_ev)
+            crop_png = rep_dir / crop_ev["cropRelPath"]
+            self.assertTrue(crop_png.is_file())
+
+            # Inspect rendered PNG pixels: must contain red highlight box + contrast-boosted gray
+            pix = pymupdf.Pixmap(str(crop_png))
+            samples = pix.samples
+            n = pix.n
+            red_hits = 0
+            boosted_gray_hits = 0
+            for i in range(0, len(samples), n):
+                r, g, b = samples[i], samples[i + 1], samples[i + 2]
+                if r > 200 and g < 80 and b < 80:
+                    red_hits += 1
+                elif r == g == b and 90 <= r <= 185:
+                    boosted_gray_hits += 1
+            self.assertGreater(red_hits, 200, "Expected 3px red highlight box around target bbox")
+            self.assertGreater(boosted_gray_hits, 200, "Expected contrast-boosted faint CAD gray strokes")
+
+            # Verify report.html markers & JS syntax via node --check
+            html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
+            for needle in ("lbPdfLink", "/project-file/", "Abrir PDF", "normSearch", 'normalize("NFD")', "normCompact", "matchesQuery"):
+                self.assertIn(needle, html_text)
+            scripts = re.findall(r"<script>(.*?)</script>", html_text, flags=re.S)
+            self.assertEqual(len(scripts), 1)
+            if shutil.which("node"):
+                js_tmp = rep_dir / "_check_script.js"
+                js_tmp.write_text(scripts[0], encoding="utf-8")
+                res = subprocess.run(["node", "--check", str(js_tmp)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            # Verify HTTP server GET /project-file/<rel_path> inline PDF & traversal rejection
+            srv = create_report_server(str(rep_dir), "report.html", str(proj_dir), port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                encoded_rel = urllib.parse.quote(pdf_rel, safe="/")
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/project-file/{encoded_rel}") as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "application/pdf")
+                    self.assertIn("inline", resp.headers.get("Content-Disposition", ""))
+                    pdf_bytes = resp.read()
+                    self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/project-file/%2e%2e/secret.pdf")
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_portable_relocatable_report_html_and_server_relpath(self) -> None:
+        """report.html strips author absolute paths; server resolves projectRelPrefix and relPath."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "portable_proj"
+            outside = root / "outside.xlsx"
+            outside.write_bytes(b"secret")
+
+            mem_rel = "01 - Docs/&CR-E-LB 7002.xlsx"
+            mem = proj_dir / mem_rel
+            _make_xlsx(
+                mem,
+                {
+                    "7002": [
+                        ["ITEM", "AGRUPAMENTO", "COD_ENG", "DISCIPLINA", "DESCRICAO"],
+                        ["1", "A", "DR2", "INST", "UNIAO MACHO FEMEA"],
+                    ]
+                },
+            )
+            pdf_rel = "02 - Inst/&CR-J-ZH 8006_Rev.0.pdf"
+            _make_pdf(proj_dir / pdf_rel, ["Capa"], annots_page1=["DR2"])
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope="ALL",
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model_json_path = rep_dir / "report_model.json"
+            model = json.loads(model_json_path.read_text(encoding="utf-8"))
+            self.assertEqual(model["meta"]["projectRelPrefix"], "../..")
+            self.assertEqual(model["meta"]["memorialRelPath"], mem_rel)
+
+            # report.html must NOT leak host's absolute projectDir (raw, JSON-escaped, or URI)
+            html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
+            self.assertNotIn(str(proj_dir), html_text)
+            self.assertNotIn(str(proj_dir).replace("\\", "\\\\"), html_text)
+            self.assertNotIn(proj_dir.as_uri(), html_text)
+            self.assertIn('"projectRelPrefix": "../.."', html_text)
+            self.assertIn("getEffectiveRelPrefix", html_text)
+            self.assertIn("u.hostname", html_text)
+
+            # Simulate moving the folder to another PC where old meta.projectDir no longer exists
+            model["meta"]["projectDir"] = r"Z:\NonExistentAuthorMachine\OldPath\portable_proj"
+            model_json_path.write_text(json.dumps(model, ensure_ascii=False), encoding="utf-8")
+
+            r_dir, entry, resolved_proj = resolve_report_target(str(rep_dir / "report.html"))
+            self.assertEqual(entry, "report.html")
+            self.assertEqual(os.path.normcase(resolved_proj or ""), os.path.normcase(str(proj_dir)))
+
+            # POST /api/open with relPath works and blocks '..' traversal with 403
+            srv = create_report_server(r_dir, entry, resolved_proj, port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with patch("proj_cli.server.open_native_file") as mock_open:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/open",
+                        data=json.dumps({"relPath": mem_rel}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        self.assertEqual(resp.status, 200)
+                        res_json = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(res_json["ok"])
+                        mock_open.assert_called_once()
+
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/open",
+                    data=json.dumps({"relPath": "../outside.xlsx"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_bad)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_extract_pdf_merges_touching_shx_duplicate_annots(self) -> None:
+        """Touching AutoCAD SHX main+icon annots merge into 1 unioned bbox; distant ones stay separate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = Path(tmp) / "shx_pair.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=1200, height=800)
+            # Touching pair for EL-8305 (main box + trailing 6x9 icon box)
+            page.add_freetext_annot(pymupdf.Rect(404.0, 575.0, 457.0, 590.0), "EL-8305")
+            page.add_freetext_annot(pymupdf.Rect(456.0, 578.0, 462.0, 587.0), "EL-8305")
+            # Distant second occurrence of EL-8305 on the same page
+            page.add_freetext_annot(pymupdf.Rect(900.0, 575.0, 960.0, 590.0), "EL-8305")
+            doc.save(str(pdf_path))
+            doc.close()
+
+            res = extract_pdf(str(pdf_path))
+            annots = [c for c in res["chunks"] if c["kind"] == "pdf_annot" and c["text"] == "EL-8305"]
+            self.assertEqual(len(annots), 2)
+            bboxes = sorted(c["bbox"] for c in annots)
+            self.assertEqual(bboxes, ["404.0,575.0,462.0,590.0", "900.0,575.0,960.0,590.0"])
+
+
+if __name__ == "__main__":
+    unittest.main()

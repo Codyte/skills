@@ -1,0 +1,2631 @@
+"""3-layer engineering project report engine: canonical IR -> md, csv, html (3-pane), json."""
+
+from __future__ import annotations
+
+import copy
+import csv
+import datetime
+import html
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import pymupdf
+
+from .bom import audit_bom
+from .paths import long_path, strip_long_path
+from .profiles import (
+    classify_doc_role,
+    decode_tag_meaning,
+    extract_doc_title,
+    load_profile,
+    normalize_tag_key,
+)
+from .quantities import aggregate_quantities
+
+SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
+CRITICAL_DOC_PRIORITY_RE = re.compile(r"-(?:LB|LC|ZH|ZK)\b", re.IGNORECASE)
+
+
+def _norm_doc_code(code: str) -> str:
+    return re.sub(r"\s+", "", code.strip()).upper()
+
+
+def _chunked(items: List[str], size: int = 400) -> List[List[str]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def _to_file_uri(abs_path: str, page: Optional[int] = None) -> str:
+    clean = strip_long_path(os.path.abspath(abs_path))
+    uri = Path(clean).as_uri()
+    if page is not None and clean.lower().endswith(".pdf"):
+        uri = f"{uri}#page={page}"
+    return uri
+
+
+def _pick_display_tag(variants: Set[str]) -> str:
+    return sorted(variants, key=lambda v: (0 if "-" in v else 1, -len(v), v))[0]
+
+
+def _build_doc_title_maps(conn: sqlite3.Connection) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build docTitleMap across ALL files (including non-latest copies) + per-rel_path titles."""
+    by_code_best: Dict[str, Tuple[Tuple[int, int, int, int], str]] = {}
+    by_rel: Dict[str, str] = {}
+
+    rows = conn.execute("SELECT rel_path, doc_code, is_latest FROM files").fetchall()
+    for r in rows:
+        rp = r["rel_path"]
+        dc = r["doc_code"]
+        title = extract_doc_title(rp, dc)
+        by_rel[rp] = title
+        if dc and title:
+            fname = os.path.basename(rp.replace("\\", "/"))
+            has_sep = 1 if " - " in fname else 0
+            is_distinct = 1 if _norm_doc_code(title) != _norm_doc_code(dc) else 0
+            score = (has_sep, is_distinct, int(r["is_latest"] or 0), len(title))
+            key = _norm_doc_code(dc)
+            prev = by_code_best.get(key)
+            if prev is None or score > prev[0]:
+                by_code_best[key] = (score, title)
+
+    doc_title_map = {k: v[1] for k, v in by_code_best.items()}
+    return doc_title_map, by_rel
+
+
+def _discover_catalog_path(
+    conn: sqlite3.Connection,
+    proj_dir: str,
+    profile: Dict[str, Any],
+) -> Optional[str]:
+    rows = conn.execute(
+        "SELECT rel_path, ext, doc_code, rev_num, emissao_rank, source_rank, is_latest "
+        "FROM files WHERE is_old = 0"
+    ).fetchall()
+    ext_rank = {".xlsm": 3, ".xlsx": 2, ".pdf": 1}
+    candidates: List[Tuple[Tuple[int, int, int, int, float, int], str]] = []
+    for r in rows:
+        role = classify_doc_role(r["rel_path"], r["doc_code"], r["ext"], profile)
+        if role != "catalog":
+            continue
+        full = os.path.join(proj_dir, r["rel_path"])
+        if not os.path.exists(long_path(full)):
+            continue
+        score = (
+            int(r["is_latest"]),
+            ext_rank.get(r["ext"].lower(), 0),
+            1 if "7002" in (r["doc_code"] or r["rel_path"]) else 0,
+            int(r["source_rank"] or 0),
+            float(r["rev_num"] if r["rev_num"] is not None else -1.0),
+            int(r["emissao_rank"] or 0),
+        )
+        candidates.append((score, full))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return strip_long_path(os.path.abspath(candidates[0][1]))
+
+
+def build_report_model(
+    conn: sqlite3.Connection,
+    *,
+    profile_name: str = "auto",
+    scope: Optional[str] = None,
+    memorial_path: Optional[str] = None,
+    latest_only: bool = True,
+    max_tags: int = 500,
+) -> Dict[str, Any]:
+    """Build the canonical Intermediate Representation (IR) for any indexed project."""
+    profile = load_profile(profile_name, conn)
+    profile_used = str(profile.get("name", "generic"))
+
+    meta_row = conn.execute("SELECT value FROM meta WHERE key='project_dir'").fetchone()
+    proj_dir = strip_long_path(meta_row["value"]) if meta_row and meta_row["value"] else os.getcwd()
+
+    doc_title_map, rel_title_map = _build_doc_title_maps(conn)
+
+    where = ["1=1"]
+    params: List[Any] = []
+    if latest_only:
+        where.append("is_latest = 1")
+    if scope:
+        where.append("LOWER(rel_path) LIKE ?")
+        params.append(f"%{scope.lower()}%")
+
+    scoped_files = conn.execute(
+        f"SELECT id, rel_path, ext, sha256, doc_code, rev, is_latest, pages, annots "
+        f"FROM files WHERE {' AND '.join(where)} ORDER BY rel_path",
+        params,
+    ).fetchall()
+
+    role_counts: Dict[str, int] = {}
+    file_info_by_rel: Dict[str, Dict[str, Any]] = {}
+    sha_to_rels: Dict[str, List[str]] = {}
+    latest_count = 0
+
+    for f in scoped_files:
+        rp = f["rel_path"]
+        dc = f["doc_code"]
+        role = classify_doc_role(rp, dc, f["ext"], profile)
+        role_counts[role] = role_counts.get(role, 0) + 1
+        if f["is_latest"] == 1:
+            latest_count += 1
+        label = dc or os.path.basename(rp)
+        title = (doc_title_map.get(_norm_doc_code(dc)) if dc else None) or rel_title_map.get(rp) or label
+        file_info_by_rel[rp] = {
+            "rel_path": rp,
+            "abs_path": strip_long_path(os.path.abspath(os.path.join(proj_dir, rp))),
+            "fileUri": _to_file_uri(os.path.join(proj_dir, rp)),
+            "doc_code": dc,
+            "doc_title": title,
+            "label": label,
+            "role": role,
+            "ext": f["ext"],
+            "rev": f["rev"],
+        }
+        sha_to_rels.setdefault(f["sha256"], []).append(rp)
+
+    dup_where = ["1=1"]
+    dup_params: List[Any] = []
+    if scope:
+        dup_where.append("LOWER(rel_path) LIKE ?")
+        dup_params.append(f"%{scope.lower()}%")
+    dup_groups_count = conn.execute(
+        f"SELECT COUNT(*) FROM (SELECT sha256 FROM files WHERE {' AND '.join(dup_where)} GROUP BY sha256 HAVING COUNT(*) > 1)",
+        dup_params,
+    ).fetchone()[0]
+
+    resolved_memorial = (
+        strip_long_path(os.path.abspath(memorial_path))
+        if memorial_path
+        else _discover_catalog_path(conn, proj_dir, profile)
+    )
+
+    doc_links: Dict[str, Dict[str, Any]] = {}
+    ext_link_prio = {".pdf": 0, ".xlsm": 1, ".xlsx": 2, ".docx": 3, ".dwg": 4}
+    link_where = "WHERE is_latest = 1" if latest_only else ""
+    for lr in conn.execute(
+        f"SELECT rel_path, ext, doc_code FROM files {link_where} ORDER BY rel_path"
+    ).fetchall():
+        rp = lr["rel_path"]
+        dc = lr["doc_code"]
+        ckey = re.sub(r"\s+", " ", dc.strip()).upper() if dc and dc.strip() else rp
+        title = (doc_title_map.get(_norm_doc_code(dc)) if dc else None) or rel_title_map.get(rp) or (dc or os.path.basename(rp))
+        abs_lp = strip_long_path(os.path.abspath(os.path.join(proj_dir, rp)))
+        entry = {
+            "rel_path": rp,
+            "absPath": abs_lp,
+            "doc_code": dc,
+            "doc_title": title,
+            "fileUri": _to_file_uri(abs_lp),
+            "_prio": ext_link_prio.get(lr["ext"].lower(), 9),
+        }
+        prev_l = doc_links.get(ckey)
+        if prev_l is None or entry["_prio"] < prev_l["_prio"]:
+            doc_links[ckey] = entry
+        doc_links.setdefault(rp, entry)
+    for v in doc_links.values():
+        v.pop("_prio", None)
+
+    catalog_audit: Optional[Dict[str, Any]] = None
+    if resolved_memorial and os.path.exists(long_path(resolved_memorial)):
+        catalog_audit = audit_bom(conn, resolved_memorial, scope=scope, latest_only=latest_only)
+        catalog_audit["docLinks"] = doc_links
+        # Attach fileUris to BOM audit entries for one-click opening in HTML inspector
+        for section in ("missingFromMemorial", "matchedInLCs"):
+            for item in catalog_audit.get(section, []):
+                item["fileLinks"] = [
+                    {
+                        "rel_path": rp,
+                        "absPath": strip_long_path(os.path.abspath(os.path.join(proj_dir, rp))),
+                        "doc_code": file_info_by_rel.get(rp, {}).get("doc_code"),
+                        "doc_title": file_info_by_rel.get(rp, {}).get("doc_title") or os.path.basename(rp),
+                        "fileUri": _to_file_uri(os.path.join(proj_dir, rp)),
+                    }
+                    for rp in item.get("files", [])
+                ]
+
+    known_doc_codes: Set[str] = {
+        _norm_doc_code(r["doc_code"])
+        for r in conn.execute("SELECT DISTINCT doc_code FROM files WHERE doc_code IS NOT NULL").fetchall()
+    }
+
+    scoped_shas = sorted(sha_to_rels.keys())
+    doc_ref_citations: Dict[str, Set[str]] = {}
+    # Group inst_tag occurrences by normalized key (merging ES-8307 and ES8307)
+    tag_groups: Dict[str, Dict[str, Any]] = {}
+
+    for sha_batch in _chunked(scoped_shas):
+        ph = ",".join("?" for _ in sha_batch)
+        rows = conn.execute(
+            f"SELECT sha256, kind, value, location, page, bbox "
+            f"FROM entities WHERE sha256 IN ({ph}) AND kind IN ('doc_ref', 'inst_tag')",
+            sha_batch,
+        ).fetchall()
+        for r in rows:
+            rels = sha_to_rels.get(r["sha256"], [])
+            if r["kind"] == "doc_ref":
+                ref_val = re.sub(r"\s+", " ", r["value"].strip()).upper()
+                doc_ref_citations.setdefault(ref_val, set()).update(rels)
+            elif r["kind"] == "inst_tag":
+                raw_val = r["value"].strip().upper()
+                nkey = normalize_tag_key(raw_val)
+                if not nkey:
+                    continue
+                grp = tag_groups.setdefault(
+                    nkey,
+                    {
+                        "variants": set(),
+                        "rels": set(),
+                        "occ": [],  # (sha256, rel_path, location, page, bbox)
+                    },
+                )
+                grp["variants"].add(raw_val)
+                grp["rels"].update(rels)
+                for rp in rels:
+                    grp["occ"].append((r["sha256"], rp, r["location"], r["page"], r["bbox"]))
+
+    missing_doc_refs: List[Dict[str, Any]] = []
+    for ref_val, cited_set in doc_ref_citations.items():
+        if _norm_doc_code(ref_val) not in known_doc_codes:
+            sorted_cited = sorted(cited_set)
+            missing_doc_refs.append(
+                {
+                    "docRef": ref_val,
+                    "citationCount": len(sorted_cited),
+                    "citedIn": sorted_cited,
+                    "citedInLinks": [
+                        {
+                            "rel_path": rp,
+                            "absPath": strip_long_path(os.path.abspath(os.path.join(proj_dir, rp))),
+                            "doc_code": file_info_by_rel.get(rp, {}).get("doc_code"),
+                            "doc_title": file_info_by_rel.get(rp, {}).get("doc_title") or os.path.basename(rp),
+                            "fileUri": _to_file_uri(os.path.join(proj_dir, rp)),
+                        }
+                        for rp in sorted_cited
+                    ],
+                }
+            )
+    missing_doc_refs.sort(
+        key=lambda d: (
+            0 if CRITICAL_DOC_PRIORITY_RE.search(d["docRef"]) else 1,
+            -d["citationCount"],
+            d["docRef"],
+        )
+    )
+
+    # First pass over normalized tag groups -> build trace rows & sort
+    all_tag_rows: List[Tuple[str, Dict[str, Any]]] = []
+    for nkey, grp in tag_groups.items():
+        display_tag = _pick_display_tag(grp["variants"])
+        aliases = sorted(grp["variants"]) if len(grp["variants"]) > 1 else []
+        areas: Set[str] = set()
+        area_rels: Set[str] = set()
+        cable_lists: Set[str] = set()
+        typicals: Set[str] = set()
+        other_docs: Set[str] = set()
+        roles_present: Set[str] = set()
+        canon_docs: Set[str] = set()
+
+        for rp in grp["rels"]:
+            info = file_info_by_rel[rp]
+            role = info["role"]
+            lbl = info["label"]
+            canon_key = re.sub(r"\s+", " ", info["doc_code"].strip()).upper() if info["doc_code"] else rp
+            canon_docs.add(canon_key)
+            roles_present.add(role)
+            if role == "layout":
+                areas.add(lbl)
+                area_rels.add(rp)
+            elif role == "cable_list":
+                cable_lists.add(lbl)
+            elif role == "typical":
+                typicals.add(lbl)
+            else:
+                other_docs.add(lbl)
+
+        if len(roles_present) >= 2:
+            status = "OK"
+        elif roles_present == {"layout"}:
+            status = "LAYOUT_ONLY"
+        elif roles_present == {"cable_list"}:
+            status = "LIST_ONLY"
+        else:
+            status = "SINGLE_DOC"
+
+        sorted_areas = sorted(areas)
+        row = {
+            "tag": display_tag,
+            "normKey": nkey,
+            "aliases": aliases,
+            "meaning": decode_tag_meaning(display_tag),
+            "areas": sorted_areas,
+            "overlapLayouts": sorted_areas if len(sorted_areas) > 1 else [],
+            "areaRels": sorted(area_rels),
+            "cableLists": sorted(cable_lists),
+            "typicals": sorted(typicals),
+            "otherDocs": sorted(other_docs),
+            "docCount": len(canon_docs),
+            "status": status,
+            "evidences": [],
+        }
+        all_tag_rows.append((nkey, row))
+
+    all_tag_rows.sort(key=lambda item: (0 if item[1]["areas"] else 1, -item[1]["docCount"], item[1]["tag"]))
+    kept_items = all_tag_rows[: max(0, max_tags)]
+
+    # Second pass: load chunk snippets ONLY for kept tags' shas & attach up to 10 evidences each
+    needed_shas = sorted(
+        {occ[0] for nkey, _ in kept_items for occ in tag_groups[nkey]["occ"]}
+    )
+    chunk_by_bbox: Dict[Tuple[str, str, str], str] = {}
+    chunk_by_loc: Dict[Tuple[str, str], str] = {}
+    for sha_batch in _chunked(needed_shas):
+        ph = ",".join("?" for _ in sha_batch)
+        crows = conn.execute(
+            f"SELECT sha256, location, bbox, substr(text, 1, 240) AS snippet "
+            f"FROM chunks WHERE sha256 IN ({ph})",
+            sha_batch,
+        ).fetchall()
+        for cr in crows:
+            snip = re.sub(r"\s+", " ", (cr["snippet"] or "")).strip()
+            if cr["bbox"]:
+                chunk_by_bbox.setdefault((cr["sha256"], cr["location"], cr["bbox"]), snip)
+            chunk_by_loc.setdefault((cr["sha256"], cr["location"]), snip)
+
+    role_ev_priority = {"layout": 0, "cable_list": 1, "typical": 2, "pid": 3, "datasheet": 4}
+    trace_matrix: List[Dict[str, Any]] = []
+    for nkey, row in kept_items:
+        occs = tag_groups[nkey]["occ"]
+        # Deduplicate occurrences by (rel_path, location, bbox) and prioritize bbox + key roles
+        seen_occ: Set[Tuple[str, str, Optional[str]]] = set()
+        unique_occs = []
+        for sha, rp, loc, page, bbox in occs:
+            k = (rp, loc, bbox)
+            if k in seen_occ:
+                continue
+            seen_occ.add(k)
+            info = file_info_by_rel[rp]
+            unique_occs.append((
+                0 if bbox else 1,
+                role_ev_priority.get(info["role"], 9),
+                rp,
+                page or 0,
+                sha,
+                loc,
+                page,
+                bbox,
+            ))
+        unique_occs.sort()
+
+        evidences: List[Dict[str, Any]] = []
+        for _, _, rp, _, sha, loc, page, bbox in unique_occs[:10]:
+            info = file_info_by_rel[rp]
+            snip = (
+                chunk_by_bbox.get((sha, loc, bbox)) if bbox else None
+            ) or chunk_by_loc.get((sha, loc), "")
+            evidences.append(
+                {
+                    "rel_path": rp,
+                    "absPath": info["abs_path"],
+                    "fileUri": _to_file_uri(info["abs_path"], page=page),
+                    "doc_code": info["doc_code"],
+                    "doc_title": info["doc_title"],
+                    "role": info["role"],
+                    "location": loc,
+                    "page": page,
+                    "bbox": bbox,
+                    "snippet": snip[:240],
+                }
+            )
+        row["evidences"] = evidences
+        trace_matrix.append(row)
+
+    # Build areasSummary grouped by canonical layout document (dedup .pdf + .dwg of same doc_code)
+    tags_by_area_canon: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for _, row in all_tag_rows:
+        for arp in row["areaRels"]:
+            ainfo = file_info_by_rel[arp]
+            ckey = re.sub(r"\s+", " ", ainfo["doc_code"].strip()).upper() if ainfo["doc_code"] else arp
+            tags_by_area_canon.setdefault(ckey, {})[row["tag"]] = {
+                "tag": row["tag"],
+                "status": row["status"],
+                "meaning": row["meaning"],
+                "docCount": row["docCount"],
+            }
+
+    layout_best_by_canon: Dict[str, Tuple[int, str, Dict[str, Any]]] = {}
+    for rp, info in file_info_by_rel.items():
+        if info["role"] != "layout":
+            continue
+        ckey = re.sub(r"\s+", " ", info["doc_code"].strip()).upper() if info["doc_code"] else rp
+        prio = 0 if info["ext"].lower() == ".pdf" else 1
+        prev = layout_best_by_canon.get(ckey)
+        if prev is None or (prio, rp) < (prev[0], prev[1]):
+            layout_best_by_canon[ckey] = (prio, rp, info)
+
+    areas_summary: List[Dict[str, Any]] = []
+    for ckey, (_, rp, info) in sorted(layout_best_by_canon.items(), key=lambda kv: (kv[1][2]["doc_code"] or "", kv[0])):
+        area_tags = sorted(
+            tags_by_area_canon.get(ckey, {}).values(),
+            key=lambda t: (0 if t["status"] == "LAYOUT_ONLY" else 1, t["tag"]),
+        )
+        ok_cnt = sum(1 for t in area_tags if t["status"] == "OK")
+        orphan_cnt = sum(1 for t in area_tags if t["status"] == "LAYOUT_ONLY")
+        areas_summary.append(
+            {
+                "doc_code": info["doc_code"] or info["label"],
+                "doc_title": info["doc_title"],
+                "rel_path": rp,
+                "absPath": info["abs_path"],
+                "fileUri": info["fileUri"],
+                "tagCount": len(area_tags),
+                "okCount": ok_cnt,
+                "orphanCount": orphan_cnt,
+                "tags": area_tags,
+            }
+        )
+
+    # Strip internal areaRels helper key from serialized traceMatrix
+    for row in trace_matrix:
+        row.pop("areaRels", None)
+
+    # Build deterministic findings
+    findings: List[Dict[str, Any]] = []
+    for ref in missing_doc_refs:
+        findings.append(
+            {
+                "severity": "CRITICAL",
+                "category": "MISSING_DOC_REF",
+                "code": ref["docRef"],
+                "count": ref["citationCount"],
+                "title": f"Missing referenced document {ref['docRef']}",
+                "detail": f"Cited in {ref['citationCount']} file(s): {', '.join(ref['citedIn'][:4])}",
+                "samples": ref["citedIn"][:6],
+            }
+        )
+
+    if catalog_audit:
+        for item in catalog_audit.get("missingFromMemorial", []):
+            findings.append(
+                {
+                    "severity": "HIGH",
+                    "category": "MISSING_FROM_CATALOG",
+                    "code": item["codigo"],
+                    "count": item["occurrences"],
+                    "title": f"Material/cable code {item['codigo']} missing from catalog",
+                    "detail": f"{item['occurrences']} occurrence(s) across {len(item['files'])} spreadsheet(s)",
+                    "samples": item.get("sampleTags", [])[:6],
+                }
+            )
+        dups_in_mem = catalog_audit.get("memorial", {}).get("duplicateCodesInMemorial", {})
+        for code, cnt in sorted(dups_in_mem.items()):
+            findings.append(
+                {
+                    "severity": "MEDIUM",
+                    "category": "DUPLICATE_IN_CATALOG",
+                    "code": code,
+                    "count": cnt,
+                    "title": f"Duplicate code {code} inside catalog ({cnt}x)",
+                    "detail": f"Appears {cnt} times in Memorial/Catalog",
+                    "samples": [],
+                }
+            )
+
+    layout_only_tags = [row["tag"] for _, row in all_tag_rows if row["status"] == "LAYOUT_ONLY"]
+    if layout_only_tags:
+        findings.append(
+            {
+                "severity": "MEDIUM",
+                "category": "ORPHAN_LAYOUT_TAGS",
+                "code": "LAYOUT_ONLY",
+                "count": len(layout_only_tags),
+                "title": f"{len(layout_only_tags)} tag(s) appear on layout drawings without cable list or typical link",
+                "detail": f"Sample orphan tags: {', '.join(layout_only_tags[:8])}",
+                "samples": layout_only_tags[:12],
+            }
+        )
+
+    if catalog_audit:
+        scope_labels = catalog_audit.get("scopeLabels") or {}
+        if scope_labels:
+            top_lbls = ", ".join(f"{k} ({v})" for k, v in list(scope_labels.items())[:5])
+            findings.append(
+                {
+                    "severity": "INFO",
+                    "category": "SCOPE_BREAKDOWN",
+                    "code": "SCOPE_LABELS",
+                    "count": sum(scope_labels.values()),
+                    "title": f"{sum(scope_labels.values())} supplier/scope label cell(s) excluded from missing BOM",
+                    "detail": top_lbls,
+                    "samples": list(scope_labels.keys())[:8],
+                }
+            )
+        unused_cnt = catalog_audit.get("summary", {}).get("memorialCodesUnusedInScope", 0)
+        if unused_cnt > 0:
+            findings.append(
+                {
+                    "severity": "INFO",
+                    "category": "UNUSED_CATALOG_CODES",
+                    "code": "UNUSED_CATALOG",
+                    "count": unused_cnt,
+                    "title": f"{unused_cnt} catalog code(s) not referenced in scoped documents",
+                    "detail": f"Scope: {scope or 'ALL'}",
+                    "samples": [],
+                }
+            )
+
+    findings.sort(key=lambda f: (SEVERITY_ORDER.get(f["severity"], 9), -int(f.get("count", 0)), f["code"]))
+
+    sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "INFO": 0}
+    for f in findings:
+        if f["severity"] in sev_counts:
+            sev_counts[f["severity"]] += 1
+
+    mem_items_for_qty = (catalog_audit.get("catalogItems") if catalog_audit else None) or []
+    missing_for_qty = (catalog_audit.get("missingFromMemorial") if catalog_audit else None) or []
+    quantified_bom = aggregate_quantities(
+        conn,
+        mem_items_for_qty,
+        missing_for_qty,
+        profile_name=profile_name,
+        scope=scope,
+        latest_only=latest_only,
+    )
+
+    for qb in quantified_bom:
+        for src in qb.get("sources", []):
+            if src.get("rel_path") and not src.get("absPath"):
+                src["absPath"] = strip_long_path(os.path.abspath(os.path.join(proj_dir, src["rel_path"])))
+    bom_summary = catalog_audit["summary"] if catalog_audit else {}
+    metrics = {
+        "scopedFiles": len(scoped_files),
+        "latestFiles": latest_count,
+        "duplicateGroups": dup_groups_count,
+        "missingDocRefs": len(missing_doc_refs),
+        "lcCodesMatched": bom_summary.get("lcCodesMatchedInMemorial", 0),
+        "lcCodesMissing": bom_summary.get("lcCodesMissingFromMemorial", 0),
+        "scopeLabelOccurrences": bom_summary.get("scopeLabelOccurrences", 0),
+        "quantifiedItemsCount": sum(1 for q in quantified_bom if q["totalQty"] > 0),
+        "quantifiedWithoutMemorialCount": sum(1 for q in quantified_bom if q["status"] == "QUANTIFICADO_SEM_MEMORIAL"),
+        "totalInstTags": len(all_tag_rows),
+        "tracedTags": len(trace_matrix),
+        "tagsOk": sum(1 for _, r in all_tag_rows if r["status"] == "OK"),
+        "tagsLayoutOnly": len(layout_only_tags),
+        "areasCount": len(areas_summary),
+        "findingsCritical": sev_counts["CRITICAL"],
+        "findingsHigh": sev_counts["HIGH"],
+        "findingsMedium": sev_counts["MEDIUM"],
+        "findingsInfo": sev_counts["INFO"],
+        "findingsTotal": len(findings),
+    }
+
+    return {
+        "meta": {
+            "projectDir": proj_dir,
+            "projectName": os.path.basename(proj_dir.rstrip("\\/")) or proj_dir,
+            "generatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "profileUsed": profile_used,
+            "scope": scope or "ALL",
+            "latestOnly": latest_only,
+            "memorialPath": resolved_memorial,
+            "memorialRelPath": _compute_memorial_rel_path(proj_dir, resolved_memorial),
+            "memorialUri": _to_file_uri(resolved_memorial) if resolved_memorial else None,
+        },
+        "metrics": metrics,
+        "inventory": {
+            "roleCounts": dict(sorted(role_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "latestFilesCount": latest_count,
+            "duplicateGroupsCount": dup_groups_count,
+            "missingDocRefs": missing_doc_refs,
+        },
+        "areasSummary": areas_summary,
+        "catalogAudit": catalog_audit,
+        "quantifiedBom": quantified_bom,
+        "traceMatrix": trace_matrix,
+        "findings": findings,
+    }
+
+
+def _compute_rel_prefix(proj_dir: str, out_dir: str) -> str:
+    """Return POSIX relative path from out_dir to proj_dir (or '' if cross-drive)."""
+    if not proj_dir or not out_dir:
+        return ""
+    try:
+        return os.path.relpath(
+            strip_long_path(os.path.abspath(proj_dir)),
+            strip_long_path(os.path.abspath(out_dir)),
+        ).replace("\\", "/")
+    except ValueError:
+        return ""
+
+
+def _compute_memorial_rel_path(proj_dir: str, memorial_path: Optional[str]) -> Optional[str]:
+    """Return POSIX relative path from proj_dir to memorial_path when inside proj_dir."""
+    if not proj_dir or not memorial_path:
+        return None
+    p_norm = os.path.normcase(os.path.realpath(os.path.abspath(strip_long_path(proj_dir))))
+    m_norm = os.path.normcase(os.path.realpath(os.path.abspath(strip_long_path(memorial_path))))
+    try:
+        if os.path.commonpath([p_norm, m_norm]) != p_norm:
+            return None
+        return os.path.relpath(
+            strip_long_path(os.path.abspath(memorial_path)),
+            strip_long_path(os.path.abspath(proj_dir)),
+        ).replace("\\", "/")
+    except ValueError:
+        return None
+
+
+def _strip_abs_paths_for_portable_html(obj: Any, proj_dir: str = "") -> None:
+    """Recursively strip machine-specific absolute paths when relative paths exist."""
+    if isinstance(obj, list):
+        for item in obj:
+            _strip_abs_paths_for_portable_html(item, proj_dir)
+        return
+    if not isinstance(obj, dict):
+        return
+    if obj.get("rel_path"):
+        obj.pop("absPath", None)
+        obj.pop("fileUri", None)
+    for k in ("projectDir", "memorialPath", "memorialUri"):
+        obj.pop(k, None)
+    mem_obj = obj.get("memorial")
+    if isinstance(mem_obj, dict) and isinstance(mem_obj.get("path"), str):
+        rel_m = _compute_memorial_rel_path(proj_dir, mem_obj["path"])
+        mem_obj["path"] = rel_m if rel_m else os.path.basename(mem_obj["path"])
+    for v in obj.values():
+        if isinstance(v, (dict, list)):
+            _strip_abs_paths_for_portable_html(v, proj_dir)
+
+
+def _match_code_strict(code: str, text_upper: str) -> Optional[int]:
+    """Return 0 for exact text match, 1 for strict token-boundary match, or None."""
+    c = (code or "").strip().upper()
+    if len(c) < 2:
+        return None
+    t = (text_upper or "").strip().upper()
+    if not t:
+        return None
+    if t == c:
+        return 0
+    if re.search(r"(?<![A-Z0-9\-/])" + re.escape(c) + r"(?![A-Z0-9\-/])", t):
+        return 1
+    return None
+
+
+_CAD_CONTRAST_LUT = bytes(
+    255 if v >= 252 else int(round(((v / 251.0) ** 3.2) * 180)) for v in range(256)
+)
+
+
+def _enhance_cad_crop(
+    pix: pymupdf.Pixmap,
+    clip: pymupdf.Rect,
+    target_rect: pymupdf.Rect,
+) -> pymupdf.Pixmap:
+    """Boost ultra-light CAD XREF gray lines and draw a crisp red highlight box around target_rect."""
+    w, h = pix.width, pix.height
+    if w <= 0 or h <= 0 or pix.n != 3:
+        return pix
+
+    buf = bytearray(pix.samples.translate(_CAD_CONTRAST_LUT))
+
+    if clip.width > 0 and clip.height > 0:
+        sx = w / clip.width
+        sy = h / clip.height
+        pad_px = 5
+        x0 = max(0, min(w - 1, int(round((target_rect.x0 - clip.x0) * sx)) - pad_px))
+        y0 = max(0, min(h - 1, int(round((target_rect.y0 - clip.y0) * sy)) - pad_px))
+        x1 = max(0, min(w - 1, int(round((target_rect.x1 - clip.x0) * sx)) + pad_px))
+        y1 = max(0, min(h - 1, int(round((target_rect.y1 - clip.y0) * sy)) + pad_px))
+
+        if x1 >= x0 and y1 >= y0:
+            thickness = 3
+            red = b"\xdc\x26\x26"  # RGB(220, 38, 38)
+            row_red = red * (x1 - x0 + 1)
+            for y in range(y0, min(h, y0 + thickness)):
+                off = (y * w + x0) * 3
+                buf[off : off + len(row_red)] = row_red
+            for y in range(max(0, y1 - thickness + 1), y1 + 1):
+                off = (y * w + x0) * 3
+                buf[off : off + len(row_red)] = row_red
+            lx1 = min(w, x0 + thickness)
+            left_red = red * (lx1 - x0)
+            rx0 = max(0, x1 - thickness + 1)
+            right_red = red * (x1 + 1 - rx0)
+            for y in range(y0, y1 + 1):
+                loff = (y * w + x0) * 3
+                buf[loff : loff + len(left_red)] = left_red
+                roff = (y * w + rx0) * 3
+                buf[roff : roff + len(right_red)] = right_red
+
+    return pymupdf.Pixmap(pymupdf.csRGB, w, h, bytes(buf), False)
+
+
+def _render_evidence_crops(
+    model: Dict[str, Any],
+    out_dir: str,
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+    max_crops: int = 120,
+    pad: float = 110.0,
+    dpi: int = 200,
+) -> List[str]:
+    """Render unique PDF bbox crops once per PDF and attach cropRelPath to quantifiedBom + traceMatrix."""
+    proj_dir = model["meta"]["projectDir"]
+    scope = model["meta"].get("scope")
+    latest_only = bool(model["meta"].get("latestOnly", True))
+
+    # Clean stale PNGs in crops/ so old runs never leave mismatched thumbnails behind
+    crops_dir = os.path.join(out_dir, "crops")
+    if os.path.isdir(long_path(crops_dir)):
+        for fn in os.listdir(long_path(crops_dir)):
+            if fn.lower().endswith(".png"):
+                try:
+                    os.remove(long_path(os.path.join(crops_dir, fn)))
+                except OSError:
+                    pass
+
+    unique_jobs: Dict[Tuple[str, int, str], Tuple[int, str]] = {}
+    jobs_by_pdf: Dict[str, List[List[Any]]] = {}
+    queued_by_item_page: Dict[Tuple[str, str, int], List[Tuple[pymupdf.Rect, Tuple[int, str], List[Any]]]] = {}
+    unique_crop_count = 0
+
+    def _parse_bbox_rect(bbox_str: str) -> Optional[pymupdf.Rect]:
+        try:
+            coords = [float(x) for x in bbox_str.split(",")]
+            if len(coords) == 4:
+                return pymupdf.Rect(*coords)
+        except ValueError:
+            pass
+        return None
+
+    def _queue_job(tag_or_code: str, abs_pdf: str, page: int, bbox: str) -> Optional[str]:
+        nonlocal unique_crop_count
+        key = (abs_pdf, page, bbox)
+        if key in unique_jobs:
+            return unique_jobs[key][1]
+
+        new_rect = _parse_bbox_rect(bbox)
+        item_page_key = (tag_or_code.upper(), abs_pdf, page)
+        if new_rect is not None:
+            margin = 6.0
+            for entry in queued_by_item_page.get(item_page_key, []):
+                ex_rect, ex_job_meta, ex_job_rec = entry
+                if (
+                    ex_rect.x0 - margin <= new_rect.x1
+                    and ex_rect.x1 + margin >= new_rect.x0
+                    and ex_rect.y0 - margin <= new_rect.y1
+                    and ex_rect.y1 + margin >= new_rect.y0
+                ):
+                    ex_rect |= new_rect
+                    ex_job_rec[1] = f"{ex_rect.x0:.1f},{ex_rect.y0:.1f},{ex_rect.x1:.1f},{ex_rect.y1:.1f}"
+                    unique_jobs[key] = ex_job_meta
+                    return ex_job_meta[1]
+
+        if unique_crop_count >= max_crops:
+            return None
+        unique_crop_count += 1
+        idx = unique_crop_count
+        safe_tag = re.sub(r"[^A-Za-z0-9_-]+", "_", tag_or_code)[:32]
+        rel_crop = f"crops/{idx}_{safe_tag}_p{page}.png"
+        job_meta = (idx, rel_crop)
+        job_rec: List[Any] = [page, bbox, rel_crop, tag_or_code]
+        unique_jobs[key] = job_meta
+        jobs_by_pdf.setdefault(abs_pdf, []).append(job_rec)
+        if new_rect is not None:
+            queued_by_item_page.setdefault(item_page_key, []).append((new_rect, job_meta, job_rec))
+        return rel_crop
+
+    # 1. Allocate up to min(80, max_crops // 2) crops for quantifiedBom items
+    bom_budget = min(80, max(1, max_crops // 2)) if max_crops > 1 else max_crops
+    bom_items = model.get("quantifiedBom") or []
+
+    # Build strict fallback pdf_annot index from scoped PDFs in SQLite
+    annot_by_token: Dict[str, List[Tuple[int, str, str, Optional[str], int, str, str]]] = {}
+    if conn is not None and bom_items:
+        where = ["ext = '.pdf'"]
+        params: List[Any] = []
+        if latest_only:
+            where.append("is_latest = 1")
+        if scope and scope != "ALL":
+            where.append("LOWER(rel_path) LIKE ?")
+            params.append(f"%{scope.lower()}%")
+        pdf_rows = conn.execute(
+            f"SELECT rel_path, sha256, doc_code FROM files WHERE {' AND '.join(where)}",
+            params,
+        ).fetchall()
+        sha_map: Dict[str, List[Tuple[str, Optional[str]]]] = {}
+        for pr in pdf_rows:
+            sha_map.setdefault(pr["sha256"], []).append((pr["rel_path"], pr["doc_code"]))
+        strict_tok_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./]{1,24})(?![A-Z0-9\-/])")
+        for sha_batch in _chunked(sorted(sha_map.keys())):
+            ph = ",".join("?" for _ in sha_batch)
+            crows = conn.execute(
+                f"SELECT sha256, page, location, bbox, text FROM chunks "
+                f"WHERE sha256 IN ({ph}) AND kind = 'pdf_annot' AND bbox IS NOT NULL",
+                sha_batch,
+            ).fetchall()
+            for cr in crows:
+                txt = (cr["text"] or "").strip().upper()
+                if not txt or not cr["page"]:
+                    continue
+                tokens = set(strict_tok_re.findall(txt))
+                if len(txt) >= 2:
+                    tokens.add(txt)
+                for rp, dc in sha_map.get(cr["sha256"], []):
+                    abs_pdf = strip_long_path(os.path.abspath(os.path.join(proj_dir, rp)))
+                    for tok in tokens:
+                        if len(tok) < 2:
+                            continue
+                        rank = 0 if txt == tok else 1
+                        bucket = annot_by_token.setdefault(tok, [])
+                        if len(bucket) < 12:
+                            bucket.append((rank, abs_pdf, rp, dc, int(cr["page"]), cr["location"], cr["bbox"]))
+
+    bom_pending_links: List[Tuple[Dict[str, Any], Tuple[str, int, str], Dict[str, Any]]] = []
+    bom_prio = {"QUANTIFICADO": 0, "QUANTIFICADO_SEM_MEMORIAL": 0, "USO_SEM_QTD": 1, "SEM_OCORRENCIA": 9}
+    ordered_bom = sorted(bom_items, key=lambda r: (bom_prio.get(r.get("status", ""), 9), -float(r.get("totalQty", 0.0))))
+
+    for row in ordered_bom:
+        if unique_crop_count >= bom_budget:
+            break
+        if row.get("status") == "SEM_OCORRENCIA":
+            continue
+        code = row["codigo"].upper()
+        if len(code) < 2:
+            continue
+        cands: List[Tuple[int, str, str, Optional[str], int, str, str, str]] = []
+        # Priority 0: exact bbox from quantified sources (e.g. ZH typical material table)
+        for s in row.get("sources", []):
+            rp = s.get("rel_path", "")
+            page = s.get("page")
+            bbox = s.get("bbox")
+            if rp.lower().endswith(".pdf") and page and bbox:
+                abs_pdf = strip_long_path(os.path.abspath(os.path.join(proj_dir, rp)))
+                cands.append((0, abs_pdf, rp, s.get("doc_code"), int(page), s.get("location", f"p.{page}"), bbox, s.get("fileUri") or _to_file_uri(abs_pdf, page=int(page))))
+        # Priority 1/2: strict token-boundary pdf_annot fallback (exact text first, then strict boundary)
+        for rank, abs_pdf, rp, dc, pg, loc, bbox in sorted(annot_by_token.get(code, []), key=lambda x: (x[0], x[4])):
+            cands.append((rank + 1, abs_pdf, rp, dc, pg, loc, bbox, _to_file_uri(abs_pdf, page=pg)))
+
+        cands.sort(key=lambda x: (x[0], x[4]))
+        seen_for_item: Set[str] = set()
+        for _prio, abs_pdf, rp, dc, pg, loc, bbox, furi in cands:
+            k = (abs_pdf, pg, bbox)
+            if len(seen_for_item) >= 3:
+                break
+            if k not in unique_jobs and unique_crop_count >= bom_budget:
+                break
+            rel_crop = _queue_job(code, abs_pdf, pg, bbox)
+            if rel_crop and rel_crop not in seen_for_item:
+                seen_for_item.add(rel_crop)
+                bom_pending_links.append((row, k, {
+                    "cropRelPath": rel_crop,
+                    "rel_path": rp,
+                    "doc_code": dc or os.path.basename(rp),
+                    "page": pg,
+                    "location": loc,
+                    "absPath": abs_pdf,
+                    "fileUri": furi,
+                }))
+
+    # 2. Allocate remaining budget for traceMatrix TAG crops
+    status_prio = {"LAYOUT_ONLY": 0, "OK": 1, "LIST_ONLY": 2, "SINGLE_DOC": 3}
+    candidates: List[Tuple[int, str, int, str, Dict[str, Any]]] = []
+    for row in model.get("traceMatrix", []):
+        prio = status_prio.get(row.get("status", ""), 9)
+        for ev in row.get("evidences", []):
+            rp = ev.get("rel_path", "")
+            page = ev.get("page")
+            bbox = ev.get("bbox")
+            if not rp.lower().endswith(".pdf") or not page or not bbox:
+                continue
+            abs_pdf = os.path.abspath(os.path.join(proj_dir, rp))
+            candidates.append((prio, row["tag"], int(page), bbox, ev | {"_abs": abs_pdf}))
+
+    candidates.sort(key=lambda c: (c[0], c[1], c[2]))
+    for _, tag, page, bbox, ev_copy in candidates:
+        _queue_job(tag, ev_copy["_abs"], page, bbox)
+
+    if not unique_jobs:
+        return []
+
+    crops_dir = os.path.join(out_dir, "crops")
+    os.makedirs(long_path(crops_dir), exist_ok=True)
+    rendered_rel_paths: Set[str] = set()
+    written_files: List[str] = []
+
+    for abs_pdf, pdf_jobs in jobs_by_pdf.items():
+        if not os.path.exists(long_path(abs_pdf)):
+            continue
+        doc = pymupdf.open(long_path(abs_pdf))
+        try:
+            for page_num, bbox_str, rel_crop, _ in pdf_jobs:
+                pidx = page_num - 1
+                if pidx < 0 or pidx >= len(doc):
+                    continue
+                try:
+                    coords = [float(x) for x in bbox_str.split(",")]
+                    if len(coords) != 4:
+                        continue
+                except ValueError:
+                    continue
+                page = doc[pidx]
+                rect = pymupdf.Rect(*coords)
+                if page.rotation != 0:
+                    rect = rect * page.rotation_matrix
+                eff_pad = max(pad, min(180.0, min(page.rect.width, page.rect.height) * 0.085))
+                clip = pymupdf.Rect(
+                    max(page.rect.x0, rect.x0 - eff_pad),
+                    max(page.rect.y0, rect.y0 - eff_pad),
+                    min(page.rect.x1, rect.x1 + eff_pad),
+                    min(page.rect.y1, rect.y1 + eff_pad),
+                )
+                if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+                    continue
+                out_png = os.path.join(out_dir, rel_crop)
+                pix = page.get_pixmap(clip=clip, dpi=dpi, annots=True, alpha=False)
+                pix = _enhance_cad_crop(pix, clip, rect)
+                pix.save(long_path(out_png))
+                rendered_rel_paths.add(rel_crop)
+                written_files.append(strip_long_path(os.path.abspath(out_png)))
+        finally:
+            doc.close()
+
+    # Attach cropRelPath to all matching evidences in traceMatrix and crops on quantifiedBom
+    for row in model.get("traceMatrix", []):
+        for ev in row.get("evidences", []):
+            rp = ev.get("rel_path", "")
+            page = ev.get("page")
+            bbox = ev.get("bbox")
+            if not rp.lower().endswith(".pdf") or not page or not bbox:
+                continue
+            abs_pdf = os.path.abspath(os.path.join(proj_dir, rp))
+            job = unique_jobs.get((abs_pdf, int(page), bbox))
+            if job and job[1] in rendered_rel_paths:
+                ev["cropRelPath"] = job[1]
+
+    for row, _k, crop_meta in bom_pending_links:
+        if crop_meta["cropRelPath"] in rendered_rel_paths:
+            row.setdefault("crops", []).append(crop_meta)
+
+    return written_files
+
+
+def render_json(model: Dict[str, Any], out_dir: str) -> str:
+    path = os.path.join(out_dir, "report_model.json")
+    os.makedirs(long_path(out_dir), exist_ok=True)
+    with open(long_path(path), "w", encoding="utf-8") as f:
+        json.dump(model, f, ensure_ascii=False, indent=2)
+    return strip_long_path(os.path.abspath(path))
+
+
+def render_markdown(model: Dict[str, Any], out_dir: str) -> str:
+    path = os.path.join(out_dir, "report.md")
+    os.makedirs(long_path(out_dir), exist_ok=True)
+    meta = model["meta"]
+    m = model["metrics"]
+    inv = model["inventory"]
+    audit = model["catalogAudit"]
+
+    lines: List[str] = [
+        f"# Engineering Project Audit Report ({meta['profileUsed']})",
+        "",
+        f"- **Project:** `{meta['projectDir']}`",
+        f"- **Scope:** `{meta['scope']}` (`latestOnly={meta['latestOnly']}`)",
+        f"- **Generated (UTC):** `{meta['generatedAt']}`",
+        f"- **Catalog / Memorial:** `{meta['memorialPath'] or 'None detected'}`",
+        "",
+        "## KPIs",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| Scoped Files | {m['scopedFiles']} |",
+        f"| Latest Files | {m['latestFiles']} |",
+        f"| Missing Referenced Docs | {m['missingDocRefs']} |",
+        f"| LC Codes Matched in Catalog | {m['lcCodesMatched']} |",
+        f"| LC Codes Missing from Catalog | {m['lcCodesMissing']} |",
+        f"| Supplier / Scope Label Cells | {m['scopeLabelOccurrences']} |",
+        f"| Traced Instrument Tags (OK / Layout-Only) | {m['totalInstTags']} ({m['tagsOk']} / {m['tagsLayoutOnly']}) |",
+        f"| Findings (CRITICAL / HIGH / MEDIUM / INFO) | {m['findingsCritical']} / {m['findingsHigh']} / {m['findingsMedium']} / {m['findingsInfo']} |",
+        "",
+        "## Findings",
+        "",
+    ]
+
+    if model["findings"]:
+        lines.extend(["| Severity | Category | Code | Count | Summary |", "| --- | --- | --- | ---: | --- |"])
+        for fnd in model["findings"]:
+            lines.append(
+                f"| {fnd['severity']} | {fnd['category']} | `{fnd['code']}` | {fnd['count']} | {fnd['title']} |"
+            )
+    else:
+        lines.append("No findings recorded.")
+
+    lines.extend(["", "## Missing Referenced Documents", ""])
+    if inv["missingDocRefs"]:
+        lines.extend(["| Referenced Doc | Citations | Cited In |", "| --- | ---: | --- |"])
+        for ref in inv["missingDocRefs"]:
+            cited = ", ".join(f"`{p}`" for p in ref["citedIn"][:4])
+            lines.append(f"| `{ref['docRef']}` | {ref['citationCount']} | {cited} |")
+    else:
+        lines.append("All referenced `&CR-...` documents exist in the indexed project.")
+
+    lines.extend(["", "## BOM / Catalog Audit & Scope Breakdown", ""])
+    if audit:
+        lines.append(
+            f"- Matched codes: **{audit['summary']['lcCodesMatchedInMemorial']}**, "
+            f"Missing from catalog: **{audit['summary']['lcCodesMissingFromMemorial']}**, "
+            f"Scope label occurrences: **{audit['summary']['scopeLabelOccurrences']}**"
+        )
+        scope_labels = audit.get("scopeLabels") or {}
+        if scope_labels:
+            lines.extend(["", "### Scope Labels (Excluded from Missing BOM)", "", "| Label | Occurrences |", "| --- | ---: |"])
+            for lbl, cnt in scope_labels.items():
+                lines.append(f"| `{lbl}` | {cnt} |")
+        missing_bom = audit.get("missingFromMemorial") or []
+        if missing_bom:
+            lines.extend(["", "### Missing Catalog Codes", "", "| Code | Occurrences | Sample Tags | Files |", "| --- | ---: | --- | --- |"])
+            for item in missing_bom[:40]:
+                tags = ", ".join(item.get("sampleTags", [])[:4])
+                files = ", ".join(os.path.basename(p) for p in item.get("files", [])[:3])
+                lines.append(f"| `{item['codigo']}` | {item['occurrences']} | {tags} | {files} |")
+    else:
+        lines.append("No catalog/memorial spreadsheet or PDF was matched for BOM auditing.")
+
+    lines.extend(["", "## Trace Matrix Summary", ""])
+    if model["traceMatrix"]:
+        lines.extend(
+            [
+                "| Tag | Meaning | Status | Docs | Areas (Layout) | Cable Lists | Typicals |",
+                "| --- | --- | --- | ---: | --- | --- | --- |",
+            ]
+        )
+        for row in model["traceMatrix"][:60]:
+            lines.append(
+                f"| `{row['tag']}` | {row.get('meaning','')} | {row['status']} | {row['docCount']} | "
+                f"{', '.join(row['areas'])} | {', '.join(row['cableLists'])} | {', '.join(row['typicals'])} |"
+            )
+    else:
+        lines.append("No `inst_tag` entities found in scoped documents.")
+
+    with open(long_path(path), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return strip_long_path(os.path.abspath(path))
+
+
+def render_csv(model: Dict[str, Any], out_dir: str) -> List[str]:
+    os.makedirs(long_path(out_dir), exist_ok=True)
+    model["meta"]["projectRelPrefix"] = _compute_rel_prefix(model["meta"].get("projectDir", ""), out_dir)
+    written: List[str] = []
+
+    tm_path = os.path.join(out_dir, "trace_matrix.csv")
+    with open(long_path(tm_path), "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["tag", "status", "docCount", "areas", "cableLists", "typicals", "otherDocs", "meaning", "aliases"])
+        for row in model["traceMatrix"]:
+            w.writerow(
+                [
+                    row["tag"],
+                    row["status"],
+                    row["docCount"],
+                    "; ".join(row["areas"]),
+                    "; ".join(row["cableLists"]),
+                    "; ".join(row["typicals"]),
+                    "; ".join(row["otherDocs"]),
+                    row.get("meaning", ""),
+                    "; ".join(row.get("aliases", [])),
+                ]
+            )
+    written.append(strip_long_path(os.path.abspath(tm_path)))
+
+    bom_path = os.path.join(out_dir, "bom_audit.csv")
+    with open(long_path(bom_path), "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["status", "codigo", "occurrences", "memorialItem", "descricao", "files", "sampleTags"])
+        audit = model.get("catalogAudit")
+        if audit:
+            for item in audit.get("missingFromMemorial", []):
+                w.writerow(
+                    [
+                        "MISSING",
+                        item["codigo"],
+                        item["occurrences"],
+                        "",
+                        "",
+                        "; ".join(item.get("files", [])),
+                        "; ".join(item.get("sampleTags", [])),
+                    ]
+                )
+            for item in audit.get("matchedInLCs", []):
+                w.writerow(
+                    [
+                        "MATCHED",
+                        item["codigo"],
+                        item["occurrences"],
+                        item.get("memorialItem", ""),
+                        item.get("descricao", ""),
+                        "; ".join(item.get("files", [])),
+                        "; ".join(item.get("sampleTags", [])),
+                    ]
+                )
+            for lbl, cnt in (audit.get("scopeLabels") or {}).items():
+                w.writerow(["SCOPE_LABEL", lbl, cnt, "", "", "", ""])
+    written.append(strip_long_path(os.path.abspath(bom_path)))
+
+    fnd_path = os.path.join(out_dir, "findings.csv")
+    with open(long_path(fnd_path), "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["severity", "category", "code", "count", "title", "detail", "samples"])
+        for fnd in model["findings"]:
+            w.writerow(
+                [
+                    fnd["severity"],
+                    fnd["category"],
+                    fnd["code"],
+                    fnd["count"],
+                    fnd["title"],
+                    fnd["detail"],
+                    "; ".join(fnd.get("samples", [])),
+                ]
+            )
+    written.append(strip_long_path(os.path.abspath(fnd_path)))
+
+    full_bom_path = os.path.join(out_dir, "bom_full_validation.csv")
+    with open(long_path(full_bom_path), "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "Status", "Familia", "Item", "Codigo", "Disciplina", "Descricao",
+            "DuplicadoNoMemorial", "DocsNoEscopo", "DocsOutrosEscopos", "Documentos",
+        ])
+        audit = model.get("catalogAudit")
+        if audit:
+            for item in audit.get("missingFromMemorial", []):
+                sample_txt = ", ".join(item.get("sampleTags", []))
+                w.writerow([
+                    "MISSING_FROM_MEMORIAL",
+                    "Ausente no Memorial",
+                    "",
+                    item["codigo"],
+                    "",
+                    f"Ocorrencias: {item['occurrences']}. TAGs: {sample_txt}" if sample_txt else f"Ocorrencias: {item['occurrences']}",
+                    0,
+                    len(item.get("files", [])),
+                    0,
+                    "; ".join(item.get("files", [])),
+                ])
+            for item in audit.get("catalogItems", []):
+                docs_combined = list(item.get("scopeDocs", [])) + list(item.get("otherDocs", []))
+                w.writerow([
+                    item["status"],
+                    item["family"],
+                    item["item"],
+                    item["codigo"],
+                    item["disciplina"],
+                    item["descricao"],
+                    item["duplicateCount"],
+                    item["scopeDocCount"],
+                    item["otherDocCount"],
+                    "; ".join(docs_combined),
+                ])
+    written.append(strip_long_path(os.path.abspath(full_bom_path)))
+
+    q_path = os.path.join(out_dir, "bom_quantified.csv")
+    with open(long_path(q_path), "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "ITEM", "AGRUPAMENTO", "COD_ENG", "DESCRICAO", "QTD_TOTAL",
+            "UNIDADE", "NO_MEMORIAL", "STATUS", "FONTES_QTD", "DETALHAMENTO",
+        ])
+        for row in model.get("quantifiedBom", []):
+            det = " | ".join(
+                f"{s.get('doc_code') or os.path.basename(s.get('rel_path', ''))} {s.get('location', '')} ({s.get('scope', '')}: {s.get('qty', 0)} {s.get('unit', '')})"
+                for s in row.get("sources", [])
+            )
+            w.writerow([
+                row["item"] if row["item"] is not None else "",
+                row["agrupamento"],
+                row["codigo"],
+                row["descricao"],
+                row["totalQty"] if row["totalQty"] > 0 else "",
+                row["unit"],
+                "SIM" if row["inMemorial"] else "NAO",
+                row["status"],
+                row["sourceCount"],
+                det,
+            ])
+    written.append(strip_long_path(os.path.abspath(q_path)))
+
+    return written
+
+
+def render_html(model: Dict[str, Any], out_dir: str) -> str:
+    """Render a 100% offline 3-pane Interactive Visual Tree Explorer HTML report."""
+    path = os.path.join(out_dir, "report.html")
+    os.makedirs(long_path(out_dir), exist_ok=True)
+    meta = model["meta"]
+    if not meta.get("projectRelPrefix") and meta.get("projectDir"):
+        meta["projectRelPrefix"] = _compute_rel_prefix(meta["projectDir"], out_dir)
+    if meta.get("memorialRelPath") is None and meta.get("projectDir") and meta.get("memorialPath"):
+        meta["memorialRelPath"] = _compute_memorial_rel_path(meta["projectDir"], meta["memorialPath"])
+    title = html.escape(f"Project Audit Explorer - {meta.get('projectName', '')} ({meta.get('scope', '')})")
+    if meta.get("projectRelPrefix"):
+        html_model = copy.deepcopy(model)
+        _strip_abs_paths_for_portable_html(html_model, meta.get("projectDir", ""))
+    else:
+        html_model = model
+    embedded_json = json.dumps(html_model, ensure_ascii=False).replace("</", "<\\/")
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+  :root {{
+    --bg: #f1f5f9; --card: #ffffff; --border: #cbd5e1; --soft: #e2e8f0;
+    --text: #0f172a; --muted: #475569; --accent: #1d4ed8; --accent-soft: #dbeafe;
+    --ok: #16a34a; --warn: #d97706; --crit: #dc2626; --high: #ea580c; --info: #0284c7;
+  }}
+  * {{ box-sizing: border-box; }}
+  html, body {{ height: 100%; margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }}
+  body {{ display: flex; flex-direction: column; overflow: hidden; }}
+  header {{ background: #0f172a; color: #f8fafc; padding: 10px 18px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; border-bottom: 1px solid #1e293b; flex-shrink: 0; }}
+  .brand {{ display: flex; align-items: center; gap: 10px; }}
+  .brand h1 {{ margin: 0; font-size: 16px; font-weight: 700; }}
+  .pill-meta {{ font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: #93c5fd; border: 1px solid #334155; }}
+  .kpis {{ display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }}
+  .kpi-btn {{ border: 1px solid #334155; background: #1e293b; color: #f8fafc; border-radius: 8px; padding: 5px 10px; cursor: pointer; font-size: 12px; display: flex; align-items: center; gap: 6px; }}
+  .kpi-btn:hover {{ border-color: #60a5fa; }}
+  .kpi-btn strong {{ font-size: 13px; }}
+  .workspace {{ flex: 1; display: grid; grid-template-columns: 300px 6px 1fr 6px 340px; min-height: 0; }}
+  @media (max-width: 1100px) {{
+    body {{ overflow: auto; }}
+    .workspace {{ grid-template-columns: 1fr; height: auto; }}
+    .pane-splitter {{ display: none; }}
+  }}
+  .pane-splitter {{ background: var(--border); cursor: col-resize; user-select: none; transition: background 0.15s; z-index: 4; }}
+  .pane-splitter:hover, .pane-splitter.dragging {{ background: #3b82f6; }}
+  .pane {{ display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--card); }}
+  .pane:last-child {{ border-right: none; background: #f8fafc; }}
+  .pane-head {{ padding: 10px 12px; border-bottom: 1px solid var(--soft); background: #f8fafc; flex-shrink: 0; }}
+  .pane-body {{ flex: 1; overflow-y: auto; padding: 12px; }}
+  .search-row {{ display: flex; flex-direction: column; gap: 8px; }}
+  input[type="search"] {{ width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: #fff; }}
+  .chk-row {{ display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }}
+  details.tree-sec {{ margin: 1px 0; border: 0; background: transparent; }}
+  details.tree-sec > summary, details.area-node > summary {{ list-style: none; cursor: pointer; user-select: none; border-radius: 4px; display: flex; align-items: center; gap: 6px; padding: 4px 6px; font-size: 12.5px; color: #1e293b; border: 1px solid transparent; }}
+  details.tree-sec > summary::-webkit-details-marker, details.area-node > summary::-webkit-details-marker {{ display: none; }}
+  details.tree-sec > summary {{ font-weight: 600; }}
+  details.tree-sec > summary:hover, details.area-node > summary:hover {{ background: #e5f3ff; }}
+  details.tree-sec > summary::before, details.area-node > summary::before {{ content: "› 📁"; font-size: 13px; color: #64748b; flex-shrink: 0; letter-spacing: 2px; }}
+  details.tree-sec[open] > summary::before, details.area-node[open] > summary::before {{ content: "⌄ 📂"; color: #2563eb; }}
+  details.tree-sec > summary > span:last-child {{ margin-left: auto; font-size: 11px; color: var(--muted); font-weight: 500; }}
+  .tree-list, details.area-node > div {{ margin-left: 13px; padding: 1px 0 2px 8px; border-left: 1px solid #e2e8f0; }}
+  details.area-node {{ margin: 1px 0; }}
+  .area-top {{ display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 500; flex: 1; min-width: 0; }}
+  .area-title {{ display: none; }}
+  .node-btn {{ width: 100%; text-align: left; border: 1px solid transparent; background: transparent; padding: 3px 6px; border-radius: 4px; cursor: pointer; font-size: 12px; display: flex; align-items: center; gap: 6px; color: var(--text); }}
+  .node-btn:hover {{ background: #e5f3ff; }}
+  .node-btn.active {{ background: #cce8ff; border-color: #99d1ff; color: #0f172a; font-weight: 600; }}
+  .dot {{ width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }}
+  .dot-OK {{ background: var(--ok); }}
+  .dot-LAYOUT_ONLY {{ background: var(--warn); }}
+  .dot-LIST_ONLY {{ background: var(--info); }}
+  .dot-SINGLE_DOC {{ background: #64748b; }}
+  .dot-CRITICAL, .dot-MISSING {{ background: var(--crit); }}
+  .dot-HIGH {{ background: var(--high); }}
+  .dot-MEDIUM {{ background: var(--warn); }}
+  .node-sub {{ font-size: 11px; color: var(--muted); margin-left: auto; max-width: 125px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; }}
+  .b-OK, .b-MATCHED {{ background: var(--ok); }}
+  .b-LAYOUT_ONLY, .b-MEDIUM {{ background: var(--warn); }}
+  .b-LIST_ONLY, .b-INFO {{ background: var(--info); }}
+  .b-SINGLE_DOC, .b-SCOPE_LABEL {{ background: #64748b; }}
+  .b-CRITICAL, .b-MISSING {{ background: var(--crit); }}
+  .b-HIGH {{ background: var(--high); }}
+  .card {{ border: 1px solid var(--soft); border-radius: 8px; padding: 14px; margin-bottom: 12px; background: #fff; }}
+  .card h2 {{ margin: 0 0 6px; font-size: 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  .card h3 {{ margin: 0 0 8px; font-size: 14px; color: #334155; }}
+  .muted {{ color: var(--muted); font-size: 13px; }}
+  .flow {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; }}
+  .flow-box {{ border: 1px solid var(--soft); border-radius: 6px; padding: 9px; background: #f8fafc; }}
+  .flow-box .fl-lbl {{ font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }}
+  .ev-item {{ border: 1px solid var(--soft); border-radius: 7px; padding: 10px 12px; margin-bottom: 8px; background: #f8fafc; }}
+  .ev-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }}
+  .ev-snip {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #fff; border: 1px solid var(--soft); padding: 7px 9px; border-radius: 5px; word-break: break-word; }}
+  .btn-link {{ display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 5px; background: var(--accent); color: #fff; text-decoration: none; font-size: 11px; font-weight: 600; }}
+  .btn-link:hover {{ background: #1e40af; }}
+  .chip {{ display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 3px 9px; font-size: 12px; cursor: pointer; margin: 2px; }}
+  .chip:hover {{ border-color: var(--accent); background: var(--accent-soft); }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }}
+  .gallery-grid {{ display: flex; flex-direction: column; gap: 10px; }}
+  .thumb-card {{ border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: #fff; cursor: pointer; }}
+  .thumb-card:hover {{ border-color: var(--accent); box-shadow: 0 2px 8px rgba(15,23,42,.1); }}
+  .thumb-card img {{ width: 100%; height: auto; display: block; background: #fff; }}
+  .thumb-cap {{ padding: 7px 9px; font-size: 11px; color: var(--muted); border-top: 1px solid var(--soft); display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }}
+  .empty {{ padding: 22px; text-align: center; color: var(--muted); font-size: 13px; border: 1px dashed var(--border); border-radius: 8px; background: #fff; }}
+  .val-bar {{ border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px; background: #f8fafc; margin-top: 10px; }}
+  .val-btns {{ display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }}
+  .val-btn {{ border: 1px solid var(--border); background: #fff; padding: 6px 11px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }}
+  .val-btn:hover {{ border-color: var(--accent); }}
+  .val-btn.sel-VALIDADO {{ background: #dcfce7; border-color: #16a34a; color: #166534; }}
+  .val-btn.sel-REVISAR {{ background: #fef3c7; border-color: #d97706; color: #92400e; }}
+  .val-btn.sel-REJEITAR {{ background: #fee2e2; border-color: #dc2626; color: #991b1b; }}
+  .val-note {{ width: 100%; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }}
+  .export-btn {{ border: 1px solid #22c55e; background: #166534; color: #fff; border-radius: 8px; padding: 5px 11px; cursor: pointer; font-size: 12px; font-weight: 700; }}
+  .export-btn:hover {{ background: #15803d; }}
+  .mode-switch {{ display: flex; gap: 6px; }}
+  .mode-btn {{ border: 1px solid #334155; background: #1e293b; color: #cbd5e1; border-radius: 8px; padding: 5px 11px; cursor: pointer; font-size: 12px; font-weight: 700; }}
+  .mode-btn.active {{ background: #2563eb; border-color: #60a5fa; color: #fff; }}
+  .bom7002-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 420px; min-height: 0; }}
+  .bom7002-view.active {{ display: grid; }}
+  @media (max-width: 1100px) {{ .bom7002-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
+  .toast {{ position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #0f172a; color: #f8fafc; padding: 9px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; box-shadow: 0 4px 16px rgba(15,23,42,.35); opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 10000; max-width: 90vw; text-align: center; }}
+  .toast.show {{ opacity: 1; }}
+  .crumb-bar {{ display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: 13px; }}
+  .crumb-back {{ border: 1px solid var(--border); background: #fff; color: var(--fg); border-radius: 6px; padding: 2px 7px; cursor: pointer; font-size: 12px; margin-right: 4px; }}
+  .crumb-back:hover:not(:disabled) {{ background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; }}
+  .crumb-back:disabled {{ opacity: .4; cursor: default; }}
+  .crumb-btn {{ border: 0; background: transparent; color: #334155; padding: 3px 7px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 500; }}
+  .crumb-btn:hover {{ background: #e2e8f0; color: #0f172a; }}
+  .crumb-sep {{ color: #94a3b8; font-size: 12px; user-select: none; }}
+  .crumb-cur {{ font-weight: 700; color: #0f172a; padding: 3px 6px; }}
+  .q-toolbar {{ padding: 10px 14px; border-bottom: 1px solid var(--soft); background: #f8fafc; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+  .q-pill {{ border: 1px solid var(--border); background: #fff; padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer; color: var(--muted); }}
+  .q-pill.active {{ background: var(--accent); border-color: var(--accent); color: #fff; }}
+  .q-table {{ width: 100%; min-width: 960px; table-layout: fixed; border-collapse: collapse; font-size: 12px; }}
+  .q-table th, .q-table td {{ padding: 8px 10px; border-bottom: 1px solid var(--soft); text-align: left; vertical-align: top; overflow: hidden; text-overflow: ellipsis; }}
+  .q-table th {{ background: #f1f5f9; position: sticky; top: 0; z-index: 2; font-weight: 700; color: #334155; cursor: pointer; user-select: none; white-space: nowrap; }}
+  .q-table th:hover {{ background: #e2e8f0; }}
+  .q-subtable {{ width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 11px; margin-top: 6px; }}
+  .q-subtable th, .q-subtable td {{ padding: 6px 7px; border-bottom: 1px solid var(--soft); text-align: left; vertical-align: top; overflow: hidden; text-overflow: ellipsis; }}
+  .q-subtable th {{ position: relative; background: #f8fafc; cursor: pointer; user-select: none; white-space: nowrap; }}
+  .sort-ind {{ font-size: 10px; margin-left: 4px; color: var(--accent); }}
+  .col-resizer {{ position: absolute; right: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 3; }}
+  .col-resizer:hover {{ background: rgba(37, 99, 235, 0.25); }}
+  .q-table tr {{ cursor: pointer; }}
+  .q-table tr:hover td {{ background: #f8fafc; }}
+  .q-table tr.selected td {{ background: var(--accent-soft); }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; }}
+  .b-QUANTIFICADO {{ background: var(--ok); }}
+  .b-QUANTIFICADO_SEM_MEMORIAL {{ background: var(--high); }}
+  .b-USO_SEM_QTD {{ background: var(--info); }}
+  .b-SEM_OCORRENCIA {{ background: #64748b; }}
+  .lightbox {{ position: fixed; inset: 0; background: rgba(15,23,42,.88); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 24px; }}
+  .lightbox.open {{ display: flex; }}
+  .lb-inner {{ max-width: 94vw; max-height: 92vh; background: #fff; border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }}
+  .lb-bar {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; background: #0f172a; color: #f8fafc; font-size: 13px; }}
+  .lb-actions {{ display: flex; align-items: center; gap: 8px; flex-shrink: 0; }}
+  .lb-close {{ border: none; background: #334155; color: #fff; padding: 4px 10px; border-radius: 5px; cursor: pointer; font-weight: 600; }}
+  .lb-inner img {{ max-width: 92vw; max-height: 82vh; object-fit: contain; display: block; background: #fff; }}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>{title}</h1>
+    <span class="pill-meta" id="profileBadge"></span>
+  </div>
+  <div class="mode-switch">
+    <button class="mode-btn active" data-mode="explorer">🌳 Explorador por Área</button>
+    <button class="mode-btn" data-mode="bom7002">📋 Lista de Materiais (7002 + Quantidades)</button>
+  </div>
+  <div class="kpis" id="kpiBar"></div>
+  <button class="kpi-btn" id="valProgressPill" title="Itens do Memorial validados manualmente"><span>Validados</span><strong id="valCount">0</strong></button>
+  <button class="export-btn" id="exportValBtn">Exportar Validação CSV</button>
+</header>
+<div class="workspace" id="explorerView">
+  <aside class="pane">
+    <div class="pane-head">
+      <div class="search-row">
+        <input type="search" id="treeSearch" placeholder="Filtrar TAG, código, área, documento...">
+        <div class="chk-row">
+          <label><input type="checkbox" id="onlyPending"> Só pendências</label>
+          <button type="button" class="crumb-back" id="collapseTreeBtn" style="margin:0" title="Fechar todos os grupos da árvore">Comprimir tudo</button>
+          <span id="treeCount"></span>
+        </div>
+      </div>
+    </div>
+    <div class="pane-body" id="treeContainer"></div>
+  </aside>
+  <div class="pane-splitter" id="expSplitLeft" title="Arraste para redimensionar"></div>
+  <main class="pane">
+    <div class="pane-head"><div class="crumb-bar" id="centerBreadcrumb"></div><span id="centerTitle" style="display:none"></span></div>
+    <div class="pane-body" id="centerPane"></div>
+  </main>
+  <div class="pane-splitter" id="expSplitRight" title="Arraste para redimensionar"></div>
+  <aside class="pane">
+    <div class="pane-head"><strong>Relacionados &amp; Evidências Visuais</strong></div>
+    <div class="pane-body" id="rightPane"></div>
+  </aside>
+</div>
+<div class="bom7002-view" id="bom7002View">
+  <section class="pane">
+    <div class="q-toolbar">
+      <button class="q-pill active" data-qfilter="quant">Só Quantificados (&gt;0)</button>
+      <button class="q-pill" data-qfilter="no_mem">Sem Cadastro no 7002</button>
+      <button class="q-pill" data-qfilter="all">Todos (<span id="qAllCount">0</span>)</button>
+      <input type="search" id="qSearch" placeholder="Filtrar item, código, descrição, família..." style="flex:1;min-width:200px;">
+      <button class="export-btn" id="exportQuantBtn">Exportar Lista Quantificada (CSV)</button>
+    </div>
+    <div class="pane-body" style="padding:0;" id="qTableWrap"></div>
+  </section>
+  <div class="pane-splitter" id="bomSplitter" title="Arraste para redimensionar"></div>
+  <aside class="pane">
+    <div class="pane-head"><strong id="qDetailTitle">Detalhamento de Quantidades (&amp;CR-E-LB 7002)</strong></div>
+    <div class="pane-body" id="qDetailPane"><div class="empty">Clique em qualquer item da tabela para ver a composição de quantidades por documento e validar.</div></div>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
+<div class="lightbox" id="lightbox">
+  <div class="lb-inner">
+    <div class="lb-bar"><span id="lbCaption"></span><div class="lb-actions"><a id="lbPdfLink" class="btn-link" target="_blank" data-open-inline="1" style="display:none">Abrir PDF</a><button class="lb-close" id="lbClose">Fechar (Esc)</button></div></div>
+    <img id="lbImg" alt="Recorte ampliado">
+  </div>
+</div>
+<script id="report-data" type="application/json">{embedded_json}</script>
+<script>
+const MODEL = JSON.parse(document.getElementById("report-data").textContent);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+const normSearch = (s) => String(s ?? "")
+  .normalize("NFD")
+  .replace(/[\\u0300-\\u036f]/g, "")
+  .toLowerCase();
+const normCompact = (s) => normSearch(s).replace(/[^a-z0-9]+/g, "");
+const matchesQuery = (haystack, rawQuery) => {{
+  const q = normSearch(rawQuery).trim();
+  if (!q) return true;
+  const h = normSearch(haystack);
+  const terms = q.split(/\\s+/).filter(Boolean);
+  if (terms.every(t => h.includes(t))) return true;
+  const hc = normCompact(haystack);
+  return terms.every(t => {{
+    const tc = t.replace(/[^a-z0-9]+/g, "");
+    return tc ? hc.includes(tc) : true;
+  }});
+}};
+
+const meta = MODEL.meta || {{}};
+const resolveAbsPath = (obj) => {{
+  if (obj && obj.absPath) return obj.absPath;
+  const rp = obj && obj.rel_path;
+  if (!rp || !meta.projectDir) return "";
+  const sep = meta.projectDir.includes("\\\\") ? "\\\\" : "/";
+  return meta.projectDir.replace(/[\\\\/]+$/, "") + sep + rp.replace(/^[\\\\/]+/, "");
+}};
+const getExt = (p) => {{
+  const m = String(p || "").match(/(\\.[A-Za-z0-9]+)(?:#.*)?$/);
+  return m ? m[1].toLowerCase() : "";
+}};
+const openBtn = (relPath, fileUri, absPath, label, cls = "btn-link", page = null, inlinePdf = false) => {{
+  const rp = relPath || "";
+  const ap = absPath || "";
+  const ext = getExt(rp || ap || fileUri);
+  const isInline = inlinePdf || (ext === ".pdf" && page !== null && page !== undefined);
+  const href = resolveRelHref(rp, page, fileUri);
+  return `<a class="${{cls}}" href="${{esc(href)}}" data-open-rel="${{esc(rp)}}" data-open-path="${{esc(ap)}}" data-open-ext="${{esc(ext)}}" data-open-inline="${{isInline ? "1" : ""}}" target="_blank">${{esc(label)}}</a>`;
+}};
+const encodeRelPath = (p) => String(p || "")
+  .replace(/\\\\/g, "/")
+  .replace(/^\\/+/, "")
+  .split("/")
+  .filter(Boolean)
+  .map(encodeURIComponent)
+  .join("/");
+const getEffectiveRelPrefix = () => {{
+  if (location.protocol === "file:" && meta.projectName) {{
+    try {{
+      const parts = decodeURIComponent(location.pathname || "").split("/").filter(Boolean);
+      const dirs = parts.slice(0, -1);
+      const target = normSearch(meta.projectName);
+      let idx = -1;
+      for (let i = dirs.length - 1; i >= 0; i--) {{
+        if (normSearch(dirs[i]) === target) {{ idx = i; break; }}
+      }}
+      if (idx >= 0) {{
+        const depth = dirs.length - 1 - idx;
+        return depth === 0 ? "." : Array(depth).fill("..").join("/");
+      }}
+    }} catch {{}}
+  }}
+  return meta.projectRelPrefix || "";
+}};
+const effectiveRelPrefix = getEffectiveRelPrefix();
+const resolveRelHref = (relPath, page, fallbackFileUri) => {{
+  const enc = encodeRelPath(relPath);
+  const hash = page ? ("#page=" + page) : "";
+  if (enc) {{
+    if (location.protocol.startsWith("http")) {{
+      return "/project-file/" + enc + hash;
+    }}
+    if (effectiveRelPrefix) {{
+      const pref = String(effectiveRelPrefix).replace(/\\\\/g, "/").replace(/\\/+$/, "");
+      return (pref ? pref + "/" : "") + enc + hash;
+    }}
+  }}
+  return fallbackFileUri || "";
+}};
+const pdfPageUrl = (relPath, fileUri, page) => resolveRelHref(relPath, page || 1, fileUri);
+let toastTimer = null;
+function showToast(msg) {{
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 3600);
+}}
+const m = MODEL.metrics || {{}};
+const areas = MODEL.areasSummary || [];
+const trace = MODEL.traceMatrix || [];
+const audit = MODEL.catalogAudit;
+const missingRefs = (MODEL.inventory && MODEL.inventory.missingDocRefs) || [];
+const findings = MODEL.findings || [];
+
+const traceByTag = new Map();
+trace.forEach(t => {{
+  traceByTag.set(t.tag, t);
+  (t.aliases || []).forEach(al => traceByTag.set(al, t));
+}});
+const areaByRel = new Map(areas.map(a => [a.rel_path, a]));
+const missingRefByCode = new Map(missingRefs.map(r => [r.docRef, r]));
+
+const bomMissing = (audit && audit.missingFromMemorial) || [];
+const bomCatalog = (audit && audit.catalogItems) || [];
+const quantifiedBom = MODEL.quantifiedBom || [];
+const docLinks = (audit && audit.docLinks) || {{}};
+const bomMatched = (audit && audit.matchedInLCs) || [];
+const bomDups = bomCatalog.filter(x => x.duplicateCount > 1);
+const bomByKey = new Map();
+bomMissing.forEach(x => bomByKey.set("MISSING:" + x.codigo, {{...x, status: "MISSING_FROM_MEMORIAL", kind: "missing"}}));
+bomCatalog.forEach(x => bomByKey.set("CAT:" + x.codigo, {{...x, kind: "catalog"}}));
+
+// LocalStorage interactive validation checklist
+const VAL_STORAGE_KEY = `proj_bom_val::${{meta.projectName || "proj"}}::${{meta.scope || "ALL"}}`;
+let valMap = {{}};
+try {{ valMap = JSON.parse(localStorage.getItem(VAL_STORAGE_KEY) || "{{}}"); }} catch {{ valMap = {{}}; }}
+function saveValMap() {{
+  try {{ localStorage.setItem(VAL_STORAGE_KEY, JSON.stringify(valMap)); }} catch {{}}
+  updateValCounter();
+}}
+function updateValCounter() {{
+  const cnt = Object.values(valMap).filter(v => v && v.status).length;
+  document.getElementById("valCount").textContent = String(cnt);
+}}
+function valIcon(code) {{
+  const v = valMap[code];
+  if (!v || !v.status) return "";
+  if (v.status === "VALIDADO") return "✅ ";
+  if (v.status === "REVISAR") return "⚠️ ";
+  if (v.status === "REJEITAR") return "❌ ";
+  return "";
+}}
+updateValCounter();
+
+document.getElementById("profileBadge").textContent = `${{meta.profileUsed || "generic"}} · ${{meta.scope || "ALL"}}`;
+
+const kpis = [
+  ["Total TAGs", m.totalInstTags || 0, "all"],
+  ["OK", m.tagsOk || 0, "ok"],
+  ["Órfãos", m.tagsLayoutOnly || 0, "pending"],
+  ["BOM Faltantes", m.lcCodesMissing || 0, "bom_missing"],
+  ["Docs Faltantes", m.missingDocRefs || 0, "missing_docs"],
+  ["Críticos", m.findingsCritical || 0, "overview"],
+];
+document.getElementById("kpiBar").innerHTML = kpis.map(([lbl, val, action]) =>
+  `<button class="kpi-btn" data-kpi="${{action}}"><span>${{esc(lbl)}}</span><strong>${{esc(val)}}</strong></button>`
+).join("");
+
+let selected = {{ type: "overview", id: "overview" }};
+let navHistory = [];
+let lastAreaId = null;
+
+function renderBreadcrumb() {{
+  const bar = document.getElementById("centerBreadcrumb");
+  if (!bar) return;
+  const projLabel = meta.projectName || "Projeto";
+  const crumbs = [{{ label: projLabel, type: "overview", id: "overview" }}];
+  if (selected.type === "area") {{
+    const a = areaByRel.get(selected.id);
+    crumbs.push({{ label: "Áreas", type: "overview", id: "overview" }});
+    crumbs.push({{ label: a ? `${{a.doc_code}}${{a.doc_title && a.doc_title !== a.doc_code ? " · " + a.doc_title.slice(0, 32) : ""}}` : selected.id, current: true }});
+  }} else if (selected.type === "tag") {{
+    const t = traceByTag.get(selected.id);
+    let parentAreaObj = (lastAreaId && areaByRel.get(lastAreaId)) || null;
+    if (parentAreaObj && t && !(t.areas || []).includes(parentAreaObj.doc_code)) parentAreaObj = null;
+    if (!parentAreaObj && t && t.areas && t.areas.length) {{
+      parentAreaObj = areas.find(a => a.doc_code === t.areas[0]) || null;
+    }}
+    crumbs.push({{ label: "Áreas", type: "overview", id: "overview" }});
+    if (parentAreaObj) {{
+      crumbs.push({{ label: parentAreaObj.doc_code, type: "area", id: parentAreaObj.rel_path }});
+    }}
+    crumbs.push({{ label: t ? t.tag : selected.id, current: true }});
+  }} else if (selected.type === "bom") {{
+    const it = bomByKey.get(selected.id);
+    crumbs.push({{ label: "Lista de Materiais (7002)", mode: "bom7002" }});
+    crumbs.push({{ label: it ? it.codigo : selected.id, current: true }});
+  }} else if (selected.type === "missing") {{
+    crumbs.push({{ label: "Documentos Faltantes", type: "overview", id: "overview" }});
+    crumbs.push({{ label: selected.id, current: true }});
+  }} else {{
+    crumbs[0].current = true;
+  }}
+  const backHtml = `<button class="crumb-back" id="crumbBackBtn" ${{navHistory.length ? "" : "disabled"}} title="Voltar">◀</button>`;
+  const trailHtml = crumbs.map((c, idx) => {{
+    const sep = idx > 0 ? '<span class="crumb-sep">›</span>' : "";
+    if (c.current) return `${{sep}}<span class="crumb-cur">${{esc(c.label)}}</span>`;
+    if (c.mode) return `${{sep}}<button class="crumb-btn" data-crumb-mode="${{esc(c.mode)}}">${{esc(c.label)}}</button>`;
+    return `${{sep}}<button class="crumb-btn" data-crumb-type="${{esc(c.type)}}" data-crumb-id="${{esc(c.id)}}">${{esc(c.label)}}</button>`;
+  }}).join("");
+  bar.innerHTML = backHtml + trailHtml;
+}}
+
+const openTreeKeys = new Set();
+
+function syncTreeActive() {{
+  document.querySelectorAll("#treeContainer .node-btn.active").forEach(el => el.classList.remove("active"));
+  document.querySelectorAll("#treeContainer .node-btn[data-type][data-id]").forEach(el => {{
+    if (el.dataset.type === selected.type && el.dataset.id === selected.id) el.classList.add("active");
+  }});
+}}
+
+function renderTree() {{
+  const tc = document.getElementById("treeContainer");
+  const prevScroll = tc.scrollTop;
+  const q = document.getElementById("treeSearch").value || "";
+  const onlyPending = document.getElementById("onlyPending").checked;
+  const detOpen = (key) => (openTreeKeys.has(key) ? "open" : "");
+  let shownNodes = 0;
+
+  // 1. Áreas / Plantas
+  let areasHtml = "";
+  let matchedAreas = 0;
+  for (const a of areas) {{
+    const areaMatches = matchesQuery([a.doc_code, a.doc_title, a.rel_path].join(" "), q);
+    const visibleTags = (a.tags || []).filter(t => {{
+      if (onlyPending && t.status === "OK") return false;
+      if (areaMatches) return true;
+      return matchesQuery([t.tag, t.meaning].join(" "), q);
+    }});
+    if (!visibleTags.length && !(areaMatches && !onlyPending)) continue;
+    matchedAreas++;
+    shownNodes += visibleTags.length;
+    const aKey = "area:" + a.rel_path;
+    areasHtml += `<details class="area-node" data-tkey="${{esc(aKey)}}" ${{detOpen(aKey)}}>
+      <summary data-select-area="${{esc(a.rel_path)}}">
+        <div class="area-top"><span>${{esc(a.doc_code)}}</span><span class="badge b-${{a.orphanCount ? "LAYOUT_ONLY" : "OK"}}">${{a.okCount}} OK / ${{a.orphanCount}} órf.</span></div>
+        <div class="area-title" title="${{esc(a.doc_title)}}">${{esc(a.doc_title)}}</div>
+      </summary>
+      <div>${{visibleTags.map(t => `<button class="node-btn ${{selected.type==='tag'&&selected.id===t.tag?'active':''}}" data-type="tag" data-id="${{esc(t.tag)}}">
+        <span class="dot dot-${{esc(t.status)}}"></span><span>${{esc(t.tag)}}</span><span class="node-sub">${{esc(t.meaning)}}</span>
+      </button>`).join("")}}</div>
+    </details>`;
+  }}
+
+  // 2. Lista de Materiais (Memorial) - 5 buckets
+  const matchBom = (x) => matchesQuery([x.codigo, x.family || "", x.descricao || "", x.disciplina || "", ...(x.sampleTags || [])].join(" "), q);
+  const visBomMiss = bomMissing.filter(matchBom);
+  const visBomInScope = onlyPending ? [] : bomCatalog.filter(x => x.status === "USED_IN_SCOPE" && matchBom(x));
+  const visBomOtherScope = onlyPending ? [] : bomCatalog.filter(x => x.status === "USED_OTHER_SCOPE" && matchBom(x));
+  const visBomDups = bomDups.filter(matchBom);
+  const visBomUnused = onlyPending ? [] : bomCatalog.filter(x => x.status === "UNUSED" && matchBom(x));
+
+  shownNodes += visBomMiss.length + visBomInScope.length + visBomOtherScope.length + visBomDups.length + visBomUnused.length;
+  const bomBtn = (key, dotCls, code, subTxt) =>
+    `<button class="node-btn ${{selected.type==='bom'&&selected.id===key?'active':''}}" data-type="bom" data-id="${{esc(key)}}"><span class="dot ${{dotCls}}"></span><span>${{valIcon(code)}}${{esc(code)}}</span><span class="node-sub">${{esc(subTxt)}}</span></button>`;
+
+  let bomHtml = "";
+  if (visBomMiss.length) {{
+    bomHtml += `<details class="area-node" data-tkey="bom:miss" ${{detOpen("bom:miss")}}><summary><div class="area-top"><span>🔴 Ausentes no Memorial (LCs)</span><span class="badge b-HIGH">${{visBomMiss.length}}</span></div></summary><div>` +
+      visBomMiss.map(x => bomBtn("MISSING:" + x.codigo, "dot-HIGH", x.codigo, x.occurrences + "x")).join("") +
+      `</div></details>`;
+  }}
+  if (visBomInScope.length) {{
+    const scopeLbl = meta.scope && meta.scope !== "ALL" ? meta.scope : "Instrumentação";
+    bomHtml += `<details class="area-node" data-tkey="bom:scope" ${{detOpen("bom:scope")}}><summary><div class="area-top"><span>🟢 Em uso no Escopo (${{esc(scopeLbl)}})</span><span class="badge b-OK">${{visBomInScope.length}}</span></div></summary><div>` +
+      visBomInScope.map(x => bomBtn("CAT:" + x.codigo, "dot-OK", x.codigo, x.scopeDocCount + " doc")).join("") +
+      `</div></details>`;
+  }}
+  if (visBomOtherScope.length) {{
+    bomHtml += `<details class="area-node" data-tkey="bom:other" ${{detOpen("bom:other")}}><summary><div class="area-top"><span>🔵 Em uso em Outras Disciplinas</span><span class="badge b-LIST_ONLY">${{visBomOtherScope.length}}</span></div></summary><div>` +
+      visBomOtherScope.map(x => bomBtn("CAT:" + x.codigo, "dot-LIST_ONLY", x.codigo, x.otherDocCount + " doc")).join("") +
+      `</div></details>`;
+  }}
+  if (visBomDups.length) {{
+    bomHtml += `<details class="area-node" data-tkey="bom:dups" ${{detOpen("bom:dups")}}><summary><div class="area-top"><span>🟡 Duplicados no Memorial</span><span class="badge b-MEDIUM">${{visBomDups.length}}</span></div></summary><div>` +
+      visBomDups.map(x => bomBtn("CAT:" + x.codigo, "dot-MEDIUM", x.codigo, x.duplicateCount + "x")).join("") +
+      `</div></details>`;
+  }}
+  if (visBomUnused.length) {{
+    const byFam = new Map();
+    visBomUnused.forEach(x => {{
+      const fam = x.family || "Outros";
+      if (!byFam.has(fam)) byFam.set(fam, []);
+      byFam.get(fam).push(x);
+    }});
+    const famHtml = Array.from(byFam.entries()).sort((a, b) => b[1].length - a[1].length).map(([fam, items]) => {{
+      const fKey = "bom:fam:" + fam;
+      return `<details class="area-node" data-tkey="${{esc(fKey)}}" ${{detOpen(fKey)}} style="padding-left:8px"><summary><div class="area-top"><span>${{esc(fam)}}</span><span class="pill-meta">${{items.length}}</span></div></summary><div>` +
+      items.map(x => bomBtn("CAT:" + x.codigo, "dot-SINGLE_DOC", x.codigo, "#" + x.item)).join("") +
+      `</div></details>`;
+    }}).join("");
+    bomHtml += `<details class="area-node" data-tkey="bom:unused" ${{detOpen("bom:unused")}}><summary><div class="area-top"><span>⚪ Sem ocorrência no Projeto</span><span class="badge b-SINGLE_DOC">${{visBomUnused.length}}</span></div></summary><div>${{famHtml}}</div></details>`;
+  }}
+
+  // 3. Documentos Faltantes
+  const visMissDocs = missingRefs.filter(r => matchesQuery([r.docRef, ...(r.citedIn||[])].join(" "), q));
+  shownNodes += visMissDocs.length;
+  const missDocsHtml = visMissDocs.map(r =>
+    `<button class="node-btn ${{selected.type==='missing'&&selected.id===r.docRef?'active':''}}" data-type="missing" data-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span><span>${{esc(r.docRef)}}</span><span class="node-sub">${{r.citationCount}} cit.</span></button>`
+  ).join("");
+
+  // 4. Outros TAGs (sem planta)
+  const otherTags = trace.filter(t => !(t.areas && t.areas.length)).filter(t => {{
+    if (onlyPending && t.status === "OK") return false;
+    return matchesQuery([t.tag, t.meaning].join(" "), q);
+  }});
+  shownNodes += otherTags.length;
+  const otherTagsHtml = otherTags.map(t =>
+    `<button class="node-btn ${{selected.type==='tag'&&selected.id===t.tag?'active':''}}" data-type="tag" data-id="${{esc(t.tag)}}"><span class="dot dot-${{esc(t.status)}}"></span><span>${{esc(t.tag)}}</span><span class="node-sub">${{esc(t.meaning)}}</span></button>`
+  ).join("");
+
+  document.getElementById("treeCount").textContent = `${{shownNodes}} itens`;
+  tc.innerHTML = `
+    <details class="tree-sec" data-tkey="sec:areas" ${{detOpen("sec:areas")}}><summary><span>Áreas / Plantas</span><span>${{matchedAreas}}</span></summary><div class="tree-list">${{areasHtml || '<div class="muted" style="padding:8px">Nenhuma área encontrada</div>'}}</div></details>
+    <details class="tree-sec" data-tkey="sec:bom" ${{detOpen("sec:bom")}}><summary><span>Lista de Materiais (Memorial)</span><span>${{visBomMiss.length + bomCatalog.length}}</span></summary><div class="tree-list">${{bomHtml || '<div class="muted" style="padding:8px">Sem dados de BOM</div>'}}</div></details>
+    <details class="tree-sec" data-tkey="sec:miss" ${{detOpen("sec:miss")}}><summary><span>Documentos Faltantes</span><span>${{visMissDocs.length}}</span></summary><div class="tree-list">${{missDocsHtml || '<div class="muted" style="padding:8px">Nenhum doc faltante</div>'}}</div></details>
+    <details class="tree-sec" data-tkey="sec:other" ${{detOpen("sec:other")}}><summary><span>Outros TAGs (sem planta)</span><span>${{otherTags.length}}</span></summary><div class="tree-list">${{otherTagsHtml || '<div class="muted" style="padding:8px">Nenhum outro TAG</div>'}}</div></details>
+  `;
+  tc.scrollTop = prevScroll;
+}}
+
+function renderRightPanel(opts) {{
+  const rp = document.getElementById("rightPane");
+  const crops = opts.crops || [];
+  const relAreas = opts.areas || [];
+  const relTags = opts.tags || [];
+  const relBom = opts.bom || [];
+  const relMiss = opts.missing || [];
+  let html = "";
+  if (crops.length) {{
+    html += `<div class="card"><h3>Recortes Visuais (${{crops.length}})</h3><div class="gallery-grid">${{crops.slice(0, 12).map(c => {{
+      const pg = c.page || 1;
+      const pdfHref = pdfPageUrl(c.rel_path, c.fileUri, pg);
+      const pdfBtn = pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg)}})</a>` : "";
+      return `
+      <div class="thumb-card" data-crop="${{esc(c.cropRelPath)}}" data-cap="${{esc(c.caption)}}" data-pdf-href="${{esc(pdfHref)}}" data-pdf-page="${{esc(pg)}}">
+        <img src="${{esc(c.cropRelPath)}}" loading="lazy" alt="${{esc(c.caption)}}">
+        <div class="thumb-cap"><span>${{esc(c.caption)}}</span>${{pdfBtn}}</div>
+      </div>`;
+    }}).join("")}}</div></div>`;
+  }}
+  if (relAreas.length) {{
+    html += `<div class="card"><h3>Áreas / Plantas Relacionadas (${{relAreas.length}})</h3><div>${{relAreas.slice(0, 20).map(a =>
+      `<button class="chip" data-type="area" data-id="${{esc(a.rel_path)}}">📂 <strong>${{esc(a.doc_code)}}</strong> <span class="muted">${{esc((a.doc_title || "").slice(0, 26))}}</span></button>`
+    ).join("")}}</div></div>`;
+  }}
+  if (relBom.length) {{
+    html += `<div class="card"><h3>Materiais / BOM Relacionados (${{relBom.length}})</h3><div>${{relBom.slice(0, 24).map(b =>
+      `<button class="chip" data-type="bom" data-id="${{esc(b.key)}}"><span class="dot ${{b.dot || 'dot-OK'}}"></span><strong>${{esc(b.codigo)}}</strong>${{b.sub ? ` <span class="muted">${{esc(b.sub)}}</span>` : ""}}</button>`
+    ).join("")}}</div></div>`;
+  }}
+  if (relTags.length) {{
+    html += `<div class="card"><h3>TAGs Relacionados (${{relTags.length}})</h3><div>${{relTags.slice(0, 30).map(t =>
+      `<button class="chip" data-type="tag" data-id="${{esc(t.tag)}}"><span class="dot dot-${{esc(t.status || 'OK')}}"></span><strong>${{esc(t.tag)}}</strong> <span class="muted">${{esc((t.meaning || "").slice(0, 22))}}</span></button>`
+    ).join("")}}</div></div>`;
+  }}
+  if (relMiss.length) {{
+    html += `<div class="card"><h3>Docs Faltantes Relacionados (${{relMiss.length}})</h3><div>${{relMiss.slice(0, 16).map(r =>
+      `<button class="chip" data-type="missing" data-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span>${{esc(r.docRef)}}</button>`
+    ).join("")}}</div></div>`;
+  }}
+  if (!html) {{
+    html = `<div class="empty">${{esc(opts.emptyMsg || "Nenhum item relacionado indexado.")}}</div>`;
+  }}
+  rp.innerHTML = html;
+}}
+
+function renderCrops(crops, emptyMsg) {{
+  renderRightPanel({{ crops, emptyMsg }});
+}}
+
+function renderCenter() {{
+  renderBreadcrumb();
+  const cp = document.getElementById("centerPane");
+  const ct = document.getElementById("centerTitle");
+
+  if (selected.type === "tag") {{
+    const t = traceByTag.get(selected.id);
+    if (!t) return;
+    ct.textContent = `TAG Inspector · ${{t.tag}}`;
+    const aliasesHtml = (t.aliases && t.aliases.length > 1) ? `<div class="muted">Grafias encontradas: ${{t.aliases.map(a => `<code>${{esc(a)}}</code>`).join(" ")}}</div>` : "";
+    const overlapBadge = (t.overlapLayouts && t.overlapLayouts.length > 1)
+      ? `<span class="badge b-MEDIUM">Sobreposição: ${{t.overlapLayouts.length}} plantas (contado 1×)</span>` : "";
+    const overlapNote = (t.overlapLayouts && t.overlapLayouts.length > 1)
+      ? `<div class="muted" style="margin-top:4px">Presente em múltiplas plantas: ${{t.overlapLayouts.map(x => `<code>${{esc(x)}}</code>`).join(" ")}}</div>` : "";
+    const flowCard = (lbl, items) => `<div class="flow-box"><div class="fl-lbl">${{lbl}}</div><div>${{items && items.length ? items.map(x => `<code>${{esc(x)}}</code>`).join("<br>") : '<span class="muted">—</span>'}}</div></div>`;
+    const evs = t.evidences || [];
+    cp.innerHTML = `
+      <div class="card">
+        <h2><span>${{esc(t.tag)}}</span><span class="badge b-${{esc(t.status)}}">${{esc(t.status)}}</span>${{overlapBadge}}</h2>
+        <div><strong>${{esc(t.meaning)}}</strong> · ${{t.docCount}} documento(s) único(s)</div>
+        ${{aliasesHtml}}
+        ${{overlapNote}}
+        <div class="flow">
+          ${{flowCard("Planta / Área", t.areas)}}
+          ${{flowCard("Lista de Cabos", t.cableLists)}}
+          ${{flowCard("Típicos", t.typicals)}}
+          ${{flowCard("Outros Docs", t.otherDocs)}}
+        </div>
+      </div>
+      <div class="card">
+        <h3>Evidências Extraídas (${{evs.length}})</h3>
+        ${{evs.length ? evs.map(ev => `
+          <div class="ev-item">
+            <div class="ev-head">
+              <div><strong>${{esc(ev.doc_code || ev.rel_path)}}</strong> · <span class="muted">${{esc(ev.doc_title || "")}} (${{esc(ev.role)}} · ${{esc(ev.location)}})</span></div>
+              ${{openBtn(ev.rel_path, ev.fileUri, resolveAbsPath(ev), "Abrir original", "btn-link", ev.page || null, getExt(ev.rel_path || ev.fileUri) === ".pdf")}}
+            </div>
+            <div class="ev-snip">${{esc(ev.snippet || "(sem trecho de texto)")}}</div>
+          </div>`).join("") : '<div class="muted">Sem trechos indexados.</div>'}}
+      </div>`;
+    const crops = evs.filter(e => e.cropRelPath).map(e => ({{
+      cropRelPath: e.cropRelPath,
+      caption: `${{e.doc_code || e.rel_path}} · p.${{e.page || 1}} · ${{e.location}}`,
+      rel_path: e.rel_path || "",
+      fileUri: e.fileUri || "",
+      page: e.page || 1,
+    }}));
+    const tagAreas = areas.filter(a => (t.areas || []).includes(a.doc_code));
+    const loopNum = (t.tag.match(/\\d{3,5}/) || [""])[0];
+    const siblingTags = loopNum ? trace.filter(x => x.tag !== t.tag && x.tag.includes(loopNum)) : [];
+    const tagDocSet = new Set([...(t.areas || []), ...(t.cableLists || []), ...(t.typicals || [])]);
+    const relBom = quantifiedBom.filter(q => (q.totalQty > 0) && (q.sources || []).some(s => tagDocSet.has(s.doc_code))).slice(0, 15).map(q => ({{
+      key: (q.inMemorial ? "CAT:" : "MISSING:") + q.codigo,
+      codigo: q.codigo,
+      dot: q.inMemorial ? "dot-OK" : "dot-HIGH",
+      sub: `${{q.totalQty}} ${{q.unit}}`,
+    }}));
+    renderRightPanel({{ crops, areas: tagAreas, tags: siblingTags, bom: relBom }});
+  }} else if (selected.type === "area") {{
+    const a = areaByRel.get(selected.id);
+    if (!a) return;
+    ct.textContent = `Área / Planta · ${{a.doc_code}}`;
+    const citedMissing = missingRefs.filter(r => (r.citedIn || []).includes(a.rel_path));
+    cp.innerHTML = `
+      <div class="card">
+        <h2><span>${{esc(a.doc_code)}}</span>${{openBtn(a.rel_path, a.fileUri, resolveAbsPath(a), "Abrir planta", "btn-link", 1, getExt(a.rel_path || a.fileUri) === ".pdf")}}</h2>
+        <div><strong>${{esc(a.doc_title)}}</strong></div>
+        <div class="muted">${{esc(a.rel_path)}} · ${{a.tagCount}} TAGs (${{a.okCount}} OK, ${{a.orphanCount}} órfãos)</div>
+      </div>
+      ${{citedMissing.length ? `<div class="card"><h3>Documentos Faltantes Citados nesta Planta</h3>${{citedMissing.map(r => `<button class="chip" data-type="missing" data-id="${{esc(r.docRef)}}"><span class="dot dot-CRITICAL"></span>${{esc(r.docRef)}}</button>`).join("")}}</div>` : ""}}
+      <div class="card">
+        <h3>TAGs nesta Área (${{a.tags.length}})</h3>
+        <div>${{a.tags.map(t => `<button class="chip" data-type="tag" data-id="${{esc(t.tag)}}"><span class="dot dot-${{esc(t.status)}}"></span><strong>${{esc(t.tag)}}</strong> <span class="muted">${{esc(t.meaning)}}</span></button>`).join("")}}</div>
+      </div>`;
+    const seenCrop = new Set();
+    const areaCrops = [];
+    for (const t of (a.tags || [])) {{
+      const fullT = traceByTag.get(t.tag);
+      for (const e of ((fullT && fullT.evidences) || [])) {{
+        if (e.cropRelPath && (e.rel_path === a.rel_path || e.doc_code === a.doc_code) && !seenCrop.has(e.cropRelPath)) {{
+          seenCrop.add(e.cropRelPath);
+          areaCrops.push({{
+            cropRelPath: e.cropRelPath,
+            caption: `${{t.tag}} · p.${{e.page || 1}} · ${{e.location}}`,
+            rel_path: e.rel_path || a.rel_path || "",
+            fileUri: e.fileUri || a.fileUri || "",
+            page: e.page || 1,
+          }});
+        }}
+      }}
+    }}
+    const areaBom = quantifiedBom.filter(q => (q.sources || []).some(s => s.doc_code === a.doc_code) || (q.crops || []).some(c => c.doc_code === a.doc_code)).map(q => ({{
+      key: (q.inMemorial ? "CAT:" : "MISSING:") + q.codigo,
+      codigo: q.codigo,
+      dot: q.inMemorial ? "dot-OK" : "dot-HIGH",
+      sub: q.totalQty > 0 ? `${{q.totalQty}} ${{q.unit}}` : "",
+    }}));
+    renderRightPanel({{ crops: areaCrops, bom: areaBom, missing: citedMissing, emptyMsg: "Sem recortes PNG nesta área." }});
+  }} else if (selected.type === "bom") {{
+    const item = bomByKey.get(selected.id);
+    if (!item) return;
+    ct.textContent = `Memorial BOM · ${{item.codigo}}`;
+    const curVal = valMap[item.codigo] || {{status: "", note: ""}};
+    const badgeCls = item.status === "USED_IN_SCOPE" ? "OK" : (item.status === "USED_OTHER_SCOPE" ? "LIST_ONLY" : (item.status === "MISSING_FROM_MEMORIAL" ? "HIGH" : "SINGLE_DOC"));
+    const dupWarn = item.duplicateCount > 1 ? `<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;"><strong>Atenção:</strong> Código duplicado ${{item.duplicateCount}}× dentro do Memorial!</div>` : "";
+    const renderDocList = (docs) => docs && docs.length ? docs.map(d => {{
+      const lk = docLinks[d];
+      return `<div class="ev-item"><div class="ev-head"><div><strong>${{esc(d)}}</strong> ${{lk ? `<span class="muted">· ${{esc(lk.doc_title || lk.rel_path)}}</span>` : ""}}</div>${{lk ? openBtn(lk.rel_path, lk.fileUri, resolveAbsPath(lk), "Abrir original", "btn-link", null, getExt(lk.rel_path || lk.fileUri) === ".pdf") : ""}}</div></div>`;
+    }}).join("") : '<div class="muted">Nenhum documento encontrado.</div>';
+
+    const lcLinks = item.fileLinks || [];
+    const tags = item.sampleTags || [];
+    cp.innerHTML = `
+      <div class="card">
+        <h2><code>${{esc(item.codigo)}}</code><span class="badge b-${{badgeCls}}">${{esc(item.status)}}</span></h2>
+        ${{item.kind === "catalog" ? `
+          <div><strong>Item #${{esc(item.item)}}</strong> · ${{esc(item.disciplina || "—")}} · Família: <strong>${{esc(item.family)}}</strong></div>
+          <div style="margin-top:8px;padding:8px 10px;background:#f8fafc;border:1px solid var(--soft);border-radius:6px;">${{esc(item.descricao || "(sem descrição)")}}</div>
+          ${{dupWarn}}
+        ` : `
+          <div><strong>Sem cadastro no Memorial de Materiais</strong></div>
+          <div class="muted" style="margin-top:4px">Ocorrências em Listas de Cabos: ${{esc(item.occurrences)}}</div>
+        `}}
+        <div class="val-bar" data-val-code="${{esc(item.codigo)}}">
+          <strong>Checklist de Validação (salvo no navegador)</strong>
+          <div class="val-btns">
+            <button class="val-btn ${{curVal.status==='VALIDADO'?'sel-VALIDADO':''}}" data-val-set="VALIDADO">✅ Validado</button>
+            <button class="val-btn ${{curVal.status==='REVISAR'?'sel-REVISAR':''}}" data-val-set="REVISAR">⚠️ Revisar</button>
+            <button class="val-btn ${{curVal.status==='REJEITAR'?'sel-REJEITAR':''}}" data-val-set="REJEITAR">❌ Rejeitar</button>
+            <button class="val-btn" data-val-set="">Limpar</button>
+          </div>
+          <input type="text" class="val-note" id="valNoteInput" placeholder="Observação / justificativa de engenharia..." value="${{esc(curVal.note || "")}}">
+        </div>
+      </div>
+      ${{item.kind === "catalog" ? `
+        <div class="card"><h3>Documentos no Escopo (${{item.scopeDocCount || 0}})</h3>${{renderDocList(item.scopeDocs)}}</div>
+        <div class="card"><h3>Documentos em Outros Escopos (${{item.otherDocCount || 0}})</h3>${{renderDocList(item.otherDocs)}}</div>
+      ` : `
+        <div class="card"><h3>Planilhas onde aparece (${{lcLinks.length}})</h3>
+          ${{lcLinks.length ? lcLinks.map(l => `<div class="ev-item"><div class="ev-head"><span><strong>${{esc(l.doc_code || l.doc_title)}}</strong> · <span class="muted">${{esc(l.rel_path)}}</span></span>${{openBtn(l.rel_path, l.fileUri, resolveAbsPath(l), "Abrir original")}}</div></div>`).join("") : '<div class="muted">—</div>'}}
+        </div>
+        <div class="card"><h3>TAGs de Exemplo</h3><div>${{tags.length ? tags.map(tg => `<button class="chip" data-type="tag" data-id="${{esc(tg)}}">${{esc(tg)}}</button>`).join("") : '<span class="muted">—</span>'}}</div></div>
+      `}}`;
+    const qRow = quantifiedBom.find(q => q.codigo === item.codigo);
+    const bomCrops = ((qRow && qRow.crops) || []).map(c => ({{
+      cropRelPath: c.cropRelPath,
+      caption: `${{item.codigo}} · ${{c.doc_code || ""}} · ${{c.location || ""}}`,
+      rel_path: c.rel_path || "",
+      fileUri: c.fileUri || "",
+      page: c.page || 1,
+    }}));
+    const bomDocCodes = new Set([...(item.scopeDocs || []), ...(item.otherDocs || []), ...((qRow && qRow.sources) || []).map(s => s.doc_code)]);
+    const bomAreas = areas.filter(a => bomDocCodes.has(a.doc_code));
+    const bomTags = (item.sampleTags || []).map(tg => traceByTag.get(tg) || {{ tag: tg, status: "OK", meaning: "" }});
+    renderRightPanel({{ crops: bomCrops, areas: bomAreas, tags: bomTags, emptyMsg: "Sem recortes visuais ou áreas vinculadas para este código." }});
+  }} else if (selected.type === "missing") {{
+    const ref = missingRefByCode.get(selected.id);
+    if (!ref) return;
+    ct.textContent = `Documento Faltante · ${{ref.docRef}}`;
+    const byCode = new Map();
+    (ref.citedInLinks || []).forEach(l => {{
+      const k = l.doc_code || l.rel_path;
+      if (!byCode.has(k)) byCode.set(k, {{ doc_code: l.doc_code || l.doc_title, rel_path: l.rel_path, files: [] }});
+      byCode.get(k).files.push(l);
+    }});
+    cp.innerHTML = `
+      <div class="card">
+        <h2><code>${{esc(ref.docRef)}}</code><span class="badge b-CRITICAL">FALTANTE</span></h2>
+        <div class="muted">Citado em ${{byCode.size}} documento(s) único(s) (${{(ref.citedInLinks || []).length}} arquivo(s)), porém nenhum arquivo com este código foi encontrado no índice.</div>
+      </div>
+      <div class="card">
+        <h3>Onde é citado (${{byCode.size}} documento(s))</h3>
+        ${{Array.from(byCode.values()).map(g => `<div class="ev-item"><div class="ev-head">
+          <div><strong>${{esc(g.doc_code)}}</strong><div class="muted">${{esc(g.rel_path)}}</div></div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap">${{g.files.map(f => {{
+            const ext = (f.rel_path.split(".").pop() || "").toUpperCase();
+            return openBtn(f.rel_path, f.fileUri, resolveAbsPath(f), "Abrir " + ext, "btn-link", null, ext === "PDF");
+          }}).join("")}}</div>
+        </div></div>`).join("")}}
+      </div>`;
+    const citedCodes = new Set(Array.from(byCode.keys()));
+    const relAreas = areas.filter(a => citedCodes.has(a.doc_code) || (ref.citedIn || []).includes(a.rel_path));
+    const relTagsMap = new Map();
+    relAreas.forEach(a => (a.tags || []).forEach(t => {{ if (!relTagsMap.has(t.tag)) relTagsMap.set(t.tag, t); }}));
+    const relCrops = [];
+    const seenC = new Set();
+    relAreas.forEach(a => (a.tags || []).slice(0, 8).forEach(t => {{
+      const ft = traceByTag.get(t.tag);
+      ((ft && ft.evidences) || []).forEach(e => {{
+        if (e.cropRelPath && (e.doc_code === a.doc_code) && !seenC.has(e.cropRelPath) && relCrops.length < 6) {{
+          seenC.add(e.cropRelPath);
+          relCrops.push({{
+            cropRelPath: e.cropRelPath,
+            caption: `${{a.doc_code}} · ${{t.tag}}`,
+            rel_path: e.rel_path || a.rel_path || "",
+            fileUri: e.fileUri || a.fileUri || "",
+            page: e.page || 1,
+          }});
+        }}
+      }});
+    }}));
+    renderRightPanel({{ crops: relCrops, areas: relAreas, tags: Array.from(relTagsMap.values()), emptyMsg: "Nenhum item relacionado indexado." }});
+  }} else {{
+    ct.textContent = "Visão Geral da Auditoria";
+    cp.innerHTML = `
+      <div class="card">
+        <h2>${{esc(meta.projectName || "Projeto")}}</h2>
+        <div class="muted">Perfil: <strong>${{esc(meta.profileUsed)}}</strong> · Escopo: <strong>${{esc(meta.scope)}}</strong> · Gerado: ${{esc(meta.generatedAt)}}</div>
+        <div style="margin-top:8px">${{(meta.memorialRelPath || meta.memorialUri) ? openBtn(meta.memorialRelPath || "", meta.memorialUri || "", meta.memorialPath || "", "Abrir Memorial / Catálogo") : '<span class="muted">Nenhum Memorial detectado</span>'}}</div>
+      </div>
+      <div class="card">
+        <h3>Principais Achados (${{findings.length}})</h3>
+        ${{findings.slice(0, 20).map(f => `<div class="ev-item">
+          <div class="ev-head"><div><span class="badge b-${{esc(f.severity)}}">${{esc(f.severity)}}</span> <strong>${{esc(f.title)}}</strong></div><code>${{esc(f.code)}}</code></div>
+          <div class="muted">${{esc(f.detail)}}</div>
+        </div>`).join("") || '<div class="muted">Nenhum achado registrado.</div>'}}
+      </div>`;
+    renderCrops([], "Selecione uma Área ou TAG na árvore à esquerda para inspecionar evidências e recortes PNG.");
+  }}
+}}
+
+function selectNode(type, id, skipHistory) {{
+  if (!skipHistory && (selected.type !== type || selected.id !== id)) {{
+    navHistory.push({{ type: selected.type, id: selected.id }});
+    if (navHistory.length > 40) navHistory.shift();
+  }}
+  if (type === "area") lastAreaId = id;
+  selected = {{ type, id }};
+  syncTreeActive();
+  renderCenter();
+}}
+
+document.getElementById("treeContainer").addEventListener("toggle", (e) => {{
+  const det = e.target;
+  if (det && det.tagName === "DETAILS" && det.dataset.tkey) {{
+    if (det.open) openTreeKeys.add(det.dataset.tkey);
+    else openTreeKeys.delete(det.dataset.tkey);
+  }}
+}}, true);
+
+document.getElementById("collapseTreeBtn").addEventListener("click", () => {{
+  openTreeKeys.clear();
+  document.querySelectorAll("#treeContainer details[open]").forEach(d => {{ d.open = false; }});
+}});
+
+document.getElementById("centerBreadcrumb").addEventListener("click", (e) => {{
+  const back = e.target.closest("#crumbBackBtn");
+  if (back && navHistory.length) {{
+    const prev = navHistory.pop();
+    selectNode(prev.type, prev.id, true);
+    return;
+  }}
+  const modeBtn = e.target.closest("[data-crumb-mode]");
+  if (modeBtn) {{
+    const targetBtn = document.querySelector(`.mode-btn[data-mode="${{modeBtn.dataset.crumbMode}}"]`);
+    if (targetBtn) targetBtn.click();
+    return;
+  }}
+  const btn = e.target.closest("[data-crumb-type][data-crumb-id]");
+  if (btn) {{ selectNode(btn.dataset.crumbType, btn.dataset.crumbId); }}
+}});
+
+document.getElementById("treeContainer").addEventListener("click", (e) => {{
+  const btn = e.target.closest("[data-type][data-id]");
+  if (btn) {{ selectNode(btn.dataset.type, btn.dataset.id); return; }}
+  const areaSum = e.target.closest("[data-select-area]");
+  if (areaSum) {{ selectNode("area", areaSum.dataset.selectArea); }}
+}});
+document.getElementById("centerPane").addEventListener("click", (e) => {{
+  const chip = e.target.closest("[data-type][data-id]");
+  if (chip) {{ selectNode(chip.dataset.type, chip.dataset.id); return; }}
+  const vbtn = e.target.closest("[data-val-set]");
+  if (vbtn) {{
+    const bar = vbtn.closest("[data-val-code]");
+    const code = bar.dataset.valCode;
+    const st = vbtn.dataset.valSet;
+    const noteEl = document.getElementById("valNoteInput");
+    const note = noteEl ? noteEl.value : "";
+    if (!st && !note) delete valMap[code];
+    else valMap[code] = {{status: st, note: note}};
+    saveValMap();
+    renderTree();
+    renderCenter();
+  }}
+}});
+document.getElementById("centerPane").addEventListener("input", (e) => {{
+  if (e.target && e.target.id === "valNoteInput") {{
+    const bar = e.target.closest("[data-val-code]");
+    const code = bar.dataset.valCode;
+    const prev = valMap[code] || {{status: "", note: ""}};
+    valMap[code] = {{status: prev.status, note: e.target.value}};
+    saveValMap();
+  }}
+}});
+document.getElementById("exportValBtn").addEventListener("click", () => {{
+  const csvCell = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+  const rows = [["Status", "Familia", "Item", "Codigo", "Disciplina", "Descricao", "ValidacaoUsuario", "Observacao", "DocsNoEscopo", "DocsOutrosEscopos", "Documentos"]];
+  bomMissing.forEach(x => {{
+    const v = valMap[x.codigo] || {{}};
+    rows.push(["MISSING_FROM_MEMORIAL", "Ausente no Memorial", "", x.codigo, "", `Ocorrencias: ${{x.occurrences}}`, v.status || "", v.note || "", (x.files || []).length, 0, (x.files || []).join("; ")]);
+  }});
+  bomCatalog.forEach(x => {{
+    const v = valMap[x.codigo] || {{}};
+    const docs = [...(x.scopeDocs || []), ...(x.otherDocs || [])];
+    rows.push([x.status, x.family, x.item, x.codigo, x.disciplina, x.descricao, v.status || "", v.note || "", x.scopeDocCount, x.otherDocCount, docs.join("; ")]);
+  }});
+  const csvBody = "\\uFEFF" + rows.map(r => r.map(csvCell).join(",")).join("\\r\\n");
+  const blob = new Blob([csvBody], {{type: "text/csv;charset=utf-8;"}});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `bom_validacao_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}});
+document.getElementById("kpiBar").addEventListener("click", (e) => {{
+  const k = e.target.closest("[data-kpi]");
+  if (!k) return;
+  const act = k.dataset.kpi;
+  if (act === "pending") {{ document.getElementById("onlyPending").checked = true; renderTree(); }}
+  else if (act === "all" || act === "ok") {{ document.getElementById("onlyPending").checked = false; renderTree(); }}
+  else if (act === "bom_missing" && bomMissing.length) selectNode("bom", "MISSING:" + bomMissing[0].codigo);
+  else if (act === "missing_docs" && missingRefs.length) selectNode("missing", missingRefs[0].docRef);
+  else selectNode("overview", "overview");
+}});
+document.getElementById("treeSearch").addEventListener("input", renderTree);
+document.getElementById("onlyPending").addEventListener("change", renderTree);
+
+const lb = document.getElementById("lightbox");
+function openLightbox(card) {{
+  document.getElementById("lbImg").src = card.dataset.crop;
+  document.getElementById("lbCaption").textContent = card.dataset.cap || "";
+  const pdfLink = document.getElementById("lbPdfLink");
+  const href = card.dataset.pdfHref || "";
+  const page = card.dataset.pdfPage || "1";
+  if (pdfLink) {{
+    if (href) {{
+      pdfLink.href = href;
+      pdfLink.textContent = `Abrir PDF (p.${{page}})`;
+      pdfLink.style.display = "inline-flex";
+    }} else {{
+      pdfLink.removeAttribute("href");
+      pdfLink.style.display = "none";
+    }}
+  }}
+  lb.classList.add("open");
+}}
+document.getElementById("rightPane").addEventListener("click", (e) => {{
+  const chip = e.target.closest("[data-type][data-id]");
+  if (chip) {{ selectNode(chip.dataset.type, chip.dataset.id); return; }}
+  if (e.target.closest("a")) return;
+  const card = e.target.closest("[data-crop]");
+  if (!card) return;
+  openLightbox(card);
+}});
+document.getElementById("lbClose").addEventListener("click", () => lb.classList.remove("open"));
+lb.addEventListener("click", (e) => {{ if (e.target === lb) lb.classList.remove("open"); }});
+document.addEventListener("keydown", (e) => {{ if (e.key === "Escape") lb.classList.remove("open"); }});
+
+// ---- 7002 Quantified BOM View ----
+let qFilter = "quant";
+let qSelectedCode = null;
+let qSort = {{ key: null, dir: 1 }};
+const qColWidths = [60, 130, 130, 290, 95, 65, 70, 155, 115];
+let isResizingCol = false;
+document.getElementById("qAllCount").textContent = String(quantifiedBom.length);
+
+function getFilteredQuantRows() {{
+  const q = document.getElementById("qSearch").value || "";
+  const list = quantifiedBom.filter(r => {{
+    if (qFilter === "quant" && !(r.totalQty > 0)) return false;
+    if (qFilter === "no_mem" && r.status !== "QUANTIFICADO_SEM_MEMORIAL") return false;
+    return matchesQuery([r.item, r.agrupamento, r.codigo, r.descricao, r.family, r.status].join(" "), q);
+  }});
+  if (qSort.key) {{
+    const k = qSort.key, d = qSort.dir;
+    list.sort((a, b) => {{
+      if (k === "item" || k === "totalQty" || k === "sourceCount") {{
+        const na = Number(a[k] ?? -1), nb = Number(b[k] ?? -1);
+        return (na - nb) * d;
+      }}
+      const va = k === "validation" ? ((valMap[a.codigo] && valMap[a.codigo].status) || "") : String(a[k] ?? "");
+      const vb = k === "validation" ? ((valMap[b.codigo] && valMap[b.codigo].status) || "") : String(b[k] ?? "");
+      return va.localeCompare(vb, "pt-BR", {{ numeric: true, sensitivity: "base" }}) * d;
+    }});
+  }}
+  return list;
+}}
+
+function renderQuantTable() {{
+  const rows = getFilteredQuantRows();
+  const wrap = document.getElementById("qTableWrap");
+  if (!rows.length) {{
+    wrap.innerHTML = '<div class="empty" style="margin:16px">Nenhum item corresponde ao filtro atual.</div>';
+    return;
+  }}
+  const colsDef = [
+    ["item", "Ítem", ""],
+    ["agrupamento", "Agrupamento", ""],
+    ["codigo", "Cód. Eng.", ""],
+    ["descricao", "Descrição", ""],
+    ["totalQty", "Qtd. Total", "num"],
+    ["unit", "Unid.", ""],
+    ["sourceCount", "Fontes", "num"],
+    ["status", "Status", ""],
+    ["validation", "Validação", ""],
+  ];
+  const colgroup = `<colgroup>${{qColWidths.map(w => `<col style="width:${{w}}px">`).join("")}}</colgroup>`;
+  const headers = colsDef.map(([k, lbl, cls], idx) => {{
+    const ind = qSort.key === k ? (qSort.dir === 1 ? "▲" : "▼") : "";
+    return `<th class="${{cls}}" data-sort-key="${{k}}" data-col-idx="${{idx}}">${{lbl}}<span class="sort-ind">${{ind}}</span><span class="col-resizer" data-resizer-idx="${{idx}}"></span></th>`;
+  }}).join("");
+  wrap.innerHTML = `<table class="q-table">${{colgroup}}<thead><tr>${{headers}}</tr></thead><tbody>${{rows.map(r => {{
+    const v = valMap[r.codigo] || {{}};
+    const vTxt = v.status ? `${{valIcon(r.codigo)}}${{v.status}}` : '<span class="muted">—</span>';
+    const qtyTxt = r.totalQty > 0 ? Number(r.totalQty).toLocaleString("pt-BR", {{maximumFractionDigits: 3}}) : "—";
+    return `<tr class="${{qSelectedCode === r.codigo ? "selected" : ""}}" data-qcode="${{esc(r.codigo)}}">
+      <td>${{r.item !== null && r.item !== undefined ? esc(r.item) : '<span class="muted">—</span>'}}</td>
+      <td>${{esc(r.agrupamento)}}</td>
+      <td><code>${{esc(r.codigo)}}</code></td>
+      <td title="${{esc(r.descricao)}}">${{esc(r.descricao)}}</td>
+      <td class="num">${{esc(qtyTxt)}}</td>
+      <td>${{esc(r.unit || "—")}}</td>
+      <td class="num">${{esc(r.sourceCount)}}</td>
+      <td><span class="badge b-${{esc(r.status)}}">${{esc(r.status)}}</span></td>
+      <td>${{vTxt}}</td>
+    </tr>`;
+  }}).join("")}}</tbody></table>`;
+}}
+
+function renderQuantDetail(code) {{
+  const pane = document.getElementById("qDetailPane");
+  const r = quantifiedBom.find(x => x.codigo === code);
+  if (!r) {{
+    pane.innerHTML = '<div class="empty">Selecione um item da tabela.</div>';
+    return;
+  }}
+  document.getElementById("qDetailTitle").textContent = `7002 · ${{r.codigo}}`;
+  const curVal = valMap[r.codigo] || {{status: "", note: ""}};
+  const scopePills = Object.entries(r.qtyByScope || {{}}).map(([sc, q]) =>
+    `<span class="chip"><strong>${{esc(sc)}}:</strong> ${{Number(q).toLocaleString("pt-BR", {{maximumFractionDigits: 3}})}} ${{esc(r.unit)}}</span>`
+  ).join("");
+  const srcs = r.sources || [];
+  const crops = r.crops || [];
+  const srcTable = srcs.length ? `<table class="q-subtable"><colgroup><col style="width:95px"><col style="width:75px"><col style="width:55px"><col style="width:95px"><col style="width:58px"></colgroup><thead><tr>
+    <th data-sub-sort="0">Documento<span class="sort-ind"></span><span class="col-resizer"></span></th>
+    <th data-sub-sort="1">Local<span class="sort-ind"></span><span class="col-resizer"></span></th>
+    <th data-sub-sort="2" class="num">Qtd<span class="sort-ind"></span><span class="col-resizer"></span></th>
+    <th data-sub-sort="3">Escopo<span class="sort-ind"></span><span class="col-resizer"></span></th>
+    <th>Link</th>
+  </tr></thead><tbody>${{srcs.map(s => `<tr>
+    <td title="${{esc(s.rel_path || '')}}"><strong>${{esc(s.doc_code || s.rel_path)}}</strong></td>
+    <td title="${{esc(s.detail || '')}}">${{esc(s.location)}}</td>
+    <td class="num">${{Number(s.qty).toLocaleString("pt-BR", {{maximumFractionDigits: 3}})}} ${{esc(s.unit)}}</td>
+    <td>${{esc(s.scope)}}</td>
+    <td>${{(s.rel_path || s.fileUri) ? openBtn(s.rel_path, s.fileUri, resolveAbsPath(s), "Abrir", "btn-link", s.page || null, getExt(s.rel_path || s.fileUri) === ".pdf") : "—"}}</td>
+  </tr>`).join("")}}</tbody></table>` : '<div class="muted">Nenhuma quantidade extraída de LC, Típico ou Planilha para este código.</div>';
+
+  const cropsHtml = crops.length ? `<div class="gallery-grid">${{crops.map(c => {{
+    const pg = c.page || 1;
+    const pdfHref = pdfPageUrl(c.rel_path, c.fileUri, pg);
+    const pdfBtn = pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg)}})</a>` : "";
+    return `
+    <div class="thumb-card" data-crop="${{esc(c.cropRelPath)}}" data-cap="${{esc((r.codigo) + ' · ' + (c.doc_code || '') + ' · ' + (c.location || ''))}}" data-pdf-href="${{esc(pdfHref)}}" data-pdf-page="${{esc(pg)}}">
+      <img src="${{esc(c.cropRelPath)}}" loading="lazy" alt="${{esc(c.doc_code || r.codigo)}}">
+      <div class="thumb-cap"><span>${{esc(c.doc_code)}} · ${{esc(c.location)}}</span>${{pdfBtn}}</div>
+    </div>`;
+  }}).join("")}}</div>` : '<div class="muted">Sem recorte PDF com bbox para este item (execute com --with-crops ou item apenas de planilha).</div>';
+
+  pane.innerHTML = `
+    <div class="card">
+      <h2><code>${{esc(r.codigo)}}</code><span class="badge b-${{esc(r.status)}}">${{esc(r.status)}}</span></h2>
+      <div><strong>Ítem:</strong> ${{r.item !== null && r.item !== undefined ? esc(r.item) : "Sem cadastro"}} · <strong>${{esc(r.agrupamento)}}</strong> · Família: <strong>${{esc(r.family)}}</strong></div>
+      <div style="margin-top:8px;padding:8px;background:#f8fafc;border:1px solid var(--soft);border-radius:6px;">${{esc(r.descricao)}}</div>
+      <div style="margin-top:8px"><strong>Qtd. Total:</strong> ${{r.totalQty > 0 ? Number(r.totalQty).toLocaleString("pt-BR", {{maximumFractionDigits: 3}}) + " " + esc(r.unit) : "0"}}</div>
+      ${{scopePills ? `<div style="margin-top:6px">${{scopePills}}</div>` : ""}}
+      <div class="val-bar" data-qval-code="${{esc(r.codigo)}}">
+        <strong>Checklist de Validação</strong>
+        <div class="val-btns">
+          <button class="val-btn ${{curVal.status==='VALIDADO'?'sel-VALIDADO':''}}" data-qval-set="VALIDADO">✅ Validado</button>
+          <button class="val-btn ${{curVal.status==='REVISAR'?'sel-REVISAR':''}}" data-qval-set="REVISAR">⚠️ Revisar</button>
+          <button class="val-btn ${{curVal.status==='REJEITAR'?'sel-REJEITAR':''}}" data-qval-set="REJEITAR">❌ Rejeitar</button>
+          <button class="val-btn" data-qval-set="">Limpar</button>
+        </div>
+        <input type="text" class="val-note" id="qValNoteInput" placeholder="Observação..." value="${{esc(curVal.note || "")}}">
+      </div>
+    </div>
+    <div class="card">
+      <h3>Composição por Documento (${{srcs.length}} fonte(s))</h3>
+      ${{srcTable}}
+    </div>
+    <div class="card">
+      <h3>Evidências Visuais do Projeto (${{crops.length}})</h3>
+      ${{cropsHtml}}
+    </div>`;
+}}
+
+document.addEventListener("mousedown", (e) => {{
+  const resizer = e.target.closest(".col-resizer");
+  if (!resizer) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const th = resizer.closest("th");
+  const tbl = th && th.closest("table");
+  if (!tbl) return;
+  const colIdx = Array.from(th.parentElement.children).indexOf(th);
+  const cols = tbl.querySelectorAll("colgroup col");
+  const targetCol = cols[colIdx];
+  const startW = th.getBoundingClientRect().width;
+  const startX = e.clientX;
+  isResizingCol = true;
+  const onMove = (mv) => {{
+    const nextW = Math.max(45, Math.round(startW + (mv.clientX - startX)));
+    if (targetCol) targetCol.style.width = nextW + "px";
+    else th.style.width = nextW + "px";
+    if (tbl.classList.contains("q-table") && colIdx < qColWidths.length) {{
+      qColWidths[colIdx] = nextW;
+    }}
+  }};
+  const onUp = () => {{
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+    setTimeout(() => {{ isResizingCol = false; }}, 40);
+  }};
+  document.addEventListener("mousemove", onMove);
+  document.addEventListener("mouseup", onUp);
+}});
+
+document.getElementById("qTableWrap").addEventListener("click", (e) => {{
+  if (isResizingCol) return;
+  const th = e.target.closest("th[data-sort-key]");
+  if (th) {{
+    const k = th.dataset.sortKey;
+    if (qSort.key === k) qSort.dir = -qSort.dir;
+    else {{ qSort.key = k; qSort.dir = (k === "totalQty" || k === "sourceCount") ? -1 : 1; }}
+    renderQuantTable();
+    return;
+  }}
+  const tr = e.target.closest("tr[data-qcode]");
+  if (!tr) return;
+  qSelectedCode = tr.dataset.qcode;
+  renderQuantTable();
+  renderQuantDetail(qSelectedCode);
+}});
+
+document.getElementById("qDetailPane").addEventListener("click", (e) => {{
+  if (isResizingCol) return;
+  const subTh = e.target.closest("th[data-sub-sort]");
+  if (subTh) {{
+    const tbl = subTh.closest("table");
+    const tbody = tbl.querySelector("tbody");
+    const cIdx = Number(subTh.dataset.subSort);
+    const dir = subTh.dataset.dir === "asc" ? -1 : 1;
+    subTh.dataset.dir = dir === 1 ? "asc" : "desc";
+    tbl.querySelectorAll(".sort-ind").forEach(sp => sp.textContent = "");
+    subTh.querySelector(".sort-ind").textContent = dir === 1 ? "▲" : "▼";
+    const rows = Array.from(tbody.querySelectorAll("tr"));
+    rows.sort((ra, rb) => ra.children[cIdx].textContent.trim().localeCompare(rb.children[cIdx].textContent.trim(), "pt-BR", {{ numeric: true, sensitivity: "base" }}) * dir);
+    rows.forEach(rw => tbody.appendChild(rw));
+    return;
+  }}
+  const card = e.target.closest("[data-crop]");
+  if (card && !e.target.closest("a")) {{
+    openLightbox(card);
+    return;
+  }}
+  const btn = e.target.closest("[data-qval-set]");
+  if (!btn) return;
+  const bar = btn.closest("[data-qval-code]");
+  const code = bar.dataset.qvalCode;
+  const st = btn.dataset.qvalSet;
+  const noteEl = document.getElementById("qValNoteInput");
+  const note = noteEl ? noteEl.value : "";
+  if (!st && !note) delete valMap[code];
+  else valMap[code] = {{status: st, note: note}};
+  saveValMap();
+  renderQuantTable();
+  renderQuantDetail(code);
+  renderTree();
+}});
+document.getElementById("qDetailPane").addEventListener("input", (e) => {{
+  if (e.target && e.target.id === "qValNoteInput") {{
+    const bar = e.target.closest("[data-qval-code]");
+    const code = bar.dataset.qvalCode;
+    const prev = valMap[code] || {{status: "", note: ""}};
+    valMap[code] = {{status: prev.status, note: e.target.value}};
+    saveValMap();
+  }}
+}});
+document.getElementById("exportQuantBtn").addEventListener("click", () => {{
+  const csvCell = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+  const rows = [["ITEM", "AGRUPAMENTO", "COD_ENG", "DESCRICAO", "QTD_TOTAL", "UNIDADE", "NO_MEMORIAL", "STATUS", "VALIDACAO_USUARIO", "OBSERVACAO", "FONTES_QTD", "DETALHAMENTO"]];
+  getFilteredQuantRows().forEach(r => {{
+    const v = valMap[r.codigo] || {{}};
+    const det = (r.sources || []).map(s => `${{s.doc_code || s.rel_path}} ${{s.location}} (${{s.scope}}: ${{s.qty}} ${{s.unit}})`).join(" | ");
+    rows.push([
+      r.item !== null && r.item !== undefined ? r.item : "",
+      r.agrupamento, r.codigo, r.descricao,
+      r.totalQty > 0 ? r.totalQty : "", r.unit,
+      r.inMemorial ? "SIM" : "NAO", r.status,
+      v.status || "", v.note || "", r.sourceCount, det,
+    ]);
+  }});
+  const csvBody = "\\uFEFF" + rows.map(r => r.map(csvCell).join(",")).join("\\r\\n");
+  const blob = new Blob([csvBody], {{type: "text/csv;charset=utf-8;"}});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `bom_7002_quantificada_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}});
+
+document.querySelectorAll(".mode-btn").forEach(btn => {{
+  btn.addEventListener("click", () => {{
+    const mode = btn.dataset.mode;
+    document.querySelectorAll(".mode-btn").forEach(b => b.classList.toggle("active", b === btn));
+    const isBom = mode === "bom7002";
+    document.getElementById("explorerView").style.display = isBom ? "none" : "grid";
+    document.getElementById("bom7002View").classList.toggle("active", isBom);
+    if (isBom) {{
+      renderQuantTable();
+      if (!qSelectedCode) {{
+        const first = getFilteredQuantRows()[0];
+        if (first) {{ qSelectedCode = first.codigo; renderQuantTable(); renderQuantDetail(qSelectedCode); }}
+      }}
+    }}
+  }});
+}});
+document.querySelectorAll(".q-pill[data-qfilter]").forEach(btn => {{
+  btn.addEventListener("click", () => {{
+    qFilter = btn.dataset.qfilter || "quant";
+    document.querySelectorAll(".q-pill[data-qfilter]").forEach(b => b.classList.toggle("active", b === btn));
+    renderQuantTable();
+  }});
+}});
+document.getElementById("qSearch").addEventListener("input", renderQuantTable);
+
+// ---- Global Local File Opener Interceptor ----
+const fileUrlToLocalPath = (href) => {{
+  try {{
+    const u = new URL(href, location.href);
+    if (u.protocol !== "file:") return "";
+    const pDecoded = decodeURIComponent(u.pathname || "");
+    if (u.hostname && u.hostname.toLowerCase() !== "localhost") {{
+      return "\\\\\\\\" + u.hostname + pDecoded.replace(/\\//g, "\\\\");
+    }}
+    let p = pDecoded;
+    if (/^\\/[A-Za-z]:\\//.test(p)) p = p.slice(1).replace(/\\//g, "\\\\");
+    return p;
+  }} catch {{
+    return "";
+  }}
+}};
+document.addEventListener("click", (e) => {{
+  const link = e.target.closest("a[data-open-rel], a[data-open-path]");
+  if (!link) return;
+  const relPath = link.dataset.openRel || "";
+  const absPath = link.dataset.openPath || "";
+  const ext = (link.dataset.openExt || getExt(relPath || absPath || link.getAttribute("href"))).toLowerCase();
+  if (location.protocol.startsWith("http")) {{
+    if (link.dataset.openInline === "1") return;
+    if (!relPath && !absPath) return;
+    e.preventDefault();
+    fetch("/api/open", {{
+      method: "POST",
+      headers: {{"Content-Type": "application/json"}},
+      body: JSON.stringify({{relPath: relPath, path: absPath}}),
+    }}).then(r => r.json()).then(res => {{
+      if (res && res.ok) showToast("Abrindo no aplicativo local...");
+      else showToast("Erro ao abrir: " + ((res && res.error) || "arquivo não encontrado"));
+    }}).catch(() => showToast("Servidor local indisponível"));
+    return;
+  }}
+  // Direct file:// mode: PDFs open cleanly in browser tab; Office/CAD files copy dynamic local path instead of downloading
+  if (ext && ext !== ".pdf") {{
+    const localPath = fileUrlToLocalPath(link.getAttribute("href")) || absPath;
+    if (localPath) {{
+      e.preventDefault();
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        navigator.clipboard.writeText(localPath).catch(() => {{}});
+      }} else {{
+        const ta = document.createElement("textarea");
+        ta.value = localPath;
+        document.body.appendChild(ta);
+        ta.select();
+        try {{ document.execCommand("copy"); }} catch {{}}
+        document.body.removeChild(ta);
+      }}
+      showToast("Caminho copiado! Dica: use 'proj open' para abrir direto no Excel/AutoCAD sem download");
+    }}
+  }}
+}});
+
+// ---- Draggable Pane Splitters ----
+let expLeftW = 300, expRightW = 340, bomRightW = 420;
+function bindSplitter(splitterId, onDrag) {{
+  const el = document.getElementById(splitterId);
+  if (!el) return;
+  el.addEventListener("mousedown", (e) => {{
+    e.preventDefault();
+    el.classList.add("dragging");
+    const onMove = (mv) => onDrag(mv.clientX, window.innerWidth);
+    const onUp = () => {{
+      el.classList.remove("dragging");
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    }};
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  }});
+}}
+bindSplitter("expSplitLeft", (cx, vw) => {{
+  expLeftW = Math.round(Math.max(200, Math.min(vw * 0.5, cx)));
+  document.getElementById("explorerView").style.gridTemplateColumns = `${{expLeftW}}px 6px 1fr 6px ${{expRightW}}px`;
+}});
+bindSplitter("expSplitRight", (cx, vw) => {{
+  expRightW = Math.round(Math.max(200, Math.min(vw * 0.5, vw - cx)));
+  document.getElementById("explorerView").style.gridTemplateColumns = `${{expLeftW}}px 6px 1fr 6px ${{expRightW}}px`;
+}});
+bindSplitter("bomSplitter", (cx, vw) => {{
+  bomRightW = Math.round(Math.max(280, Math.min(vw * 0.75, vw - cx)));
+  document.getElementById("bom7002View").style.gridTemplateColumns = `1fr 6px ${{bomRightW}}px`;
+}});
+
+renderTree();
+renderCenter();
+</script>
+</body>
+</html>
+"""
+    with open(long_path(path), "w", encoding="utf-8") as f:
+        f.write(html_doc)
+    return strip_long_path(os.path.abspath(path))
+
+
+def generate_report(
+    conn: sqlite3.Connection,
+    out_dir: str,
+    formats: Iterable[str] = ("md", "csv", "html", "json"),
+    *,
+    profile_name: str = "auto",
+    scope: Optional[str] = None,
+    memorial_path: Optional[str] = None,
+    latest_only: bool = True,
+    max_tags: int = 500,
+    with_crops: bool = False,
+    max_crops: int = 120,
+) -> Dict[str, Any]:
+    """Build canonical IR, optionally render PDF evidence crops, and emit requested formats."""
+    model = build_report_model(
+        conn,
+        profile_name=profile_name,
+        scope=scope,
+        memorial_path=memorial_path,
+        latest_only=latest_only,
+        max_tags=max_tags,
+    )
+    os.makedirs(long_path(out_dir), exist_ok=True)
+    model["meta"]["projectRelPrefix"] = _compute_rel_prefix(model["meta"].get("projectDir", ""), out_dir)
+    written: List[str] = []
+
+    if with_crops:
+        crop_files = _render_evidence_crops(model, out_dir, conn=conn, max_crops=max_crops)
+        written.extend(crop_files)
+    else:
+        crop_files = []
+
+    seen_fmts: Set[str] = set()
+    for raw_fmt in formats:
+        fmt = raw_fmt.strip().lower()
+        if not fmt or fmt in seen_fmts:
+            continue
+        seen_fmts.add(fmt)
+        if fmt == "json":
+            written.append(render_json(model, out_dir))
+        elif fmt == "md":
+            written.append(render_markdown(model, out_dir))
+        elif fmt == "csv":
+            written.extend(render_csv(model, out_dir))
+        elif fmt == "html":
+            written.append(render_html(model, out_dir))
+        else:
+            raise ValueError(f"Unsupported report format '{fmt}' (expected md, csv, html, json).")
+
+    return {
+        "outDir": strip_long_path(os.path.abspath(out_dir)),
+        "profileUsed": model["meta"]["profileUsed"],
+        "scope": model["meta"]["scope"],
+        "memorialPath": model["meta"]["memorialPath"],
+        "cropsGenerated": len(crop_files),
+        "metrics": model["metrics"],
+        "writtenFiles": written,
+    }
