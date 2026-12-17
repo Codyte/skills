@@ -1,0 +1,10 @@
+# Customer project data & local index/report artifacts (NEVER commit)
+proj/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+.proj-cache/
+.proj-reports/
+__pycache__/
+*.pyc
+*.pyo

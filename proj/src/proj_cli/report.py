@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 import pymupdf
 
 from .bom import audit_bom
+from .hookup import build_hookup_audit
 from .paths import long_path, strip_long_path
 from .profiles import (
     classify_doc_role,
@@ -769,6 +770,8 @@ def build_report_model(
         "findingsTotal": len(findings),
     }
 
+    hookup_audit = build_hookup_audit(conn, proj_dir)
+
     return {
         "meta": {
             "projectDir": proj_dir,
@@ -794,6 +797,7 @@ def build_report_model(
         "traceMatrix": trace_matrix,
         "cableTraces": cable_traces,
         "findings": findings,
+        "hookupAudit": hookup_audit,
     }
 
 
@@ -1202,9 +1206,21 @@ def _render_evidence_crops(
     cable_rows = model.get("cableTraces", [])
     sec_target_re = re.compile(r"^(CORTE|VISTA|SE[ÇC][ÃA]O)\s+([A-Z]{1,2})(?:\s*[-–]\s*\2)?$")
     orphan_cable_re = re.compile(
-        r"^(?:CCP\d+(?:-[A-Z0-9]{1,3})?-(?:PE|IE)|PETGEN\d+-\d+|DS-RM\d{3,4}[A-Z]?|C\d{2}-\d{1,2}|(?:UP|LP|CCP|QDSA|DJC|A\dFV)\d{1,2}-\d{1,2}[A-Z]?|(?:CFO|CS|CE|MC[A-Z]{0,2}\([^)]+\))-[A-Z0-9\-]{2,28})$"
+        r"^(?:CCP\d+(?:-[A-Z0-9]{1,3})?-(?:PE|IE)|PETGEN\d+-\d+|DS-RM\d{3,4}[A-Z]?|C\d{2}-\d{1,2}|(?:UP|LP|CCP|QDSA|DJC|A\dFV)\d{1,2}-\d{1,2}[A-Z]?|(?:CFO|CTT|CBP|CS|CE|CP|CR|MC[A-Z]{0,2}\([^)]+\))-[A-Z0-9\-]{2,28})$"
     )
     strict_tok_p2d_re = re.compile(r"(?<![A-Z0-9\-/])([A-Z0-9][A-Z0-9\-\./\(\)]{2,28})(?![A-Z0-9\-/])")
+    prose_word_re = re.compile(r"^[A-ZÀ-ÿ]{2,}\.?$")
+
+    def _is_prose_annot(txt: str) -> bool:
+        """True for multi-word description/note sentences (e.g. 'PAINEL DE SELAGEM DA BOMBA RM-1601A')."""
+        s = (txt or "").strip()
+        if len(s) < 20:
+            return False
+        toks = s.split()
+        if len(toks) < 3:
+            return False
+        alpha_words = sum(1 for w in toks if prose_word_re.match(w))
+        return alpha_words >= 2
     known_tags_upper: Set[str] = set()
     for tr in trace_rows:
         tu = tr["tag"].upper()
@@ -1296,36 +1312,45 @@ def _render_evidence_crops(
                             bbox_doc = pymupdf.open(long_path(fb_abs))
                             area["annotFallbackRev"] = fb_rev
 
+                    annot_text_by_key: Dict[Tuple[int, str], str] = {}
                     if annot_sha:
-                        # If inheriting from prior rev, also bring in inst_tag entities from fallback_sha
-                        if fb_rel:
-                            erows = conn.execute(
-                                "SELECT page, bbox, value FROM entities WHERE sha256 = ? AND kind = 'inst_tag' AND bbox IS NOT NULL",
-                                (annot_sha,),
-                            ).fetchall()
-                            for er in erows:
-                                pno_e = int(er["page"] or 0)
-                                val_e = (er["value"] or "").strip().upper()
-                                if not val_e or pno_e < 1 or pno_e > len(doc):
-                                    continue
-                                nb = _bbox_to_norm(bbox_doc, pno_e, er["bbox"])
-                                if not nb:
-                                    continue
-                                tr_match = trace_by_norm.get(normalize_tag_key(val_e))
-                                extra_spots_by_page.setdefault(pno_e, []).append({
-                                    "tag": tr_match["tag"] if tr_match else val_e,
-                                    "kind": "inst",
-                                    "status": tr_match.get("status", "OK") if tr_match else "LAYOUT_ONLY",
-                                    "meaning": tr_match.get("meaning", "") if tr_match else decode_tag_meaning(val_e),
-                                    "normBbox": nb,
-                                    "bbox": er["bbox"],
-                                })
-                                pages_needed_set.add(pno_e)
-
                         arows = conn.execute(
                             "SELECT page, bbox, text FROM chunks WHERE sha256 = ? AND kind = 'pdf_annot' AND bbox IS NOT NULL",
                             (annot_sha,),
                         ).fetchall()
+                        for ar in arows:
+                            annot_text_by_key[(int(ar["page"] or 0), str(ar["bbox"]))] = (ar["text"] or "").strip()
+
+                        # Include all inst_tag entities on this sheet (covers both prior-rev fallback and tags beyond traceMatrix cap)
+                        erows = conn.execute(
+                            "SELECT page, bbox, value FROM entities WHERE sha256 = ? AND kind = 'inst_tag' AND bbox IS NOT NULL",
+                            (annot_sha,),
+                        ).fetchall()
+                        for er in erows:
+                            pno_e = int(er["page"] or 0)
+                            val_e = (er["value"] or "").strip().upper()
+                            if not val_e or pno_e < 1 or pno_e > len(doc):
+                                continue
+                            raw_annot_e = annot_text_by_key.get((pno_e, str(er["bbox"])), "")
+                            if raw_annot_e and _is_prose_annot(raw_annot_e):
+                                continue
+                            tr_match = trace_by_norm.get(normalize_tag_key(val_e))
+                            # If the full annotation is a cable tag (e.g. CTT-TE3616-1) and the embedded inst_tag is not OK,
+                            # let Step C emit the exact full cable tag instead of a truncated LAYOUT_ONLY substring.
+                            if raw_annot_e and orphan_cable_re.match(raw_annot_e.upper()) and (not tr_match or tr_match.get("status") != "OK"):
+                                continue
+                            nb = _bbox_to_norm(bbox_doc, pno_e, er["bbox"])
+                            if not nb:
+                                continue
+                            extra_spots_by_page.setdefault(pno_e, []).append({
+                                "tag": tr_match["tag"] if tr_match else val_e,
+                                "kind": "inst",
+                                "status": tr_match.get("status", "OK") if tr_match else "LAYOUT_ONLY",
+                                "meaning": tr_match.get("meaning", "") if tr_match else decode_tag_meaning(val_e),
+                                "normBbox": nb,
+                                "bbox": er["bbox"],
+                            })
+                            pages_needed_set.add(pno_e)
                         # Step A: Section/View targets (strip AutoCAD %%U underline prefix)
                         sec_targets: Dict[str, Dict[str, Any]] = {}
                         for ar in arows:
@@ -1398,6 +1423,8 @@ def _render_evidence_crops(
                             raw_t = (ar["text"] or "").strip().upper()
                             if not raw_t or pno_a < 1 or pno_a > len(doc):
                                 continue
+                            if _is_prose_annot(raw_t):
+                                continue
                             toks = set(strict_tok_p2d_re.findall(raw_t))
                             if len(raw_t) >= 3:
                                 toks.add(raw_t)
@@ -1427,15 +1454,24 @@ def _render_evidence_crops(
                     continue
                 hotspots: List[Dict[str, Any]] = []
                 seen_spots: Set[Tuple[str, float, float]] = set()
+                seen_centers: Set[Tuple[float, float]] = set()
                 for hkind, row, ev, use_fb in ev_by_page.get(pno, []):
+                    if hkind == "inst":
+                        raw_ev_txt = annot_text_by_key.get((pno, str(ev["bbox"])), "")
+                        if raw_ev_txt and _is_prose_annot(raw_ev_txt):
+                            continue
+                        if raw_ev_txt and orphan_cable_re.match(raw_ev_txt.upper()) and row.get("status") != "OK":
+                            continue
                     src_doc = bbox_doc if use_fb else doc
                     nb = _bbox_to_norm(src_doc, pno, str(ev["bbox"]))
                     if not nb:
                         continue
-                    dedup_k = (row["tag"], round((nb[0] + nb[2]) / 2.0, 3), round((nb[1] + nb[3]) / 2.0, 3))
+                    ctr = (round((nb[0] + nb[2]) / 2.0, 3), round((nb[1] + nb[3]) / 2.0, 3))
+                    dedup_k = (row["tag"], ctr[0], ctr[1])
                     if dedup_k in seen_spots:
                         continue
                     seen_spots.add(dedup_k)
+                    seen_centers.add(ctr)
                     if hkind == "cable":
                         hotspots.append({
                             "tag": row["tag"],
@@ -1456,10 +1492,15 @@ def _render_evidence_crops(
                         })
                 for ex_spot in extra_spots_by_page.get(pno, []):
                     nb = ex_spot["normBbox"]
-                    dedup_k = (ex_spot["tag"], round((nb[0] + nb[2]) / 2.0, 3), round((nb[1] + nb[3]) / 2.0, 3))
+                    ctr = (round((nb[0] + nb[2]) / 2.0, 3), round((nb[1] + nb[3]) / 2.0, 3))
+                    dedup_k = (ex_spot["tag"], ctr[0], ctr[1])
                     if dedup_k in seen_spots:
                         continue
+                    # Avoid stacking an orphan_cable directly on top of an already-placed cable/inst hotspot at same bbox
+                    if ex_spot.get("kind") == "orphan_cable" and ctr in seen_centers:
+                        continue
                     seen_spots.add(dedup_k)
+                    seen_centers.add(ctr)
                     hotspots.append(ex_spot)
                 interactive_pages.append({
                     "page": pno,
@@ -1472,6 +1513,50 @@ def _render_evidence_crops(
             doc.close()
         if interactive_pages:
             area["interactivePages"] = interactive_pages
+
+    # Render interactive 2D pages for Hook-up Typicals (ZH 8001/8002) & Quote PDF (Solo)
+    hookup_audit = model.get("hookupAudit")
+    if isinstance(hookup_audit, dict) and hookup_audit.get("p2dDocs"):
+        hk_p2d_areas: List[Dict[str, Any]] = []
+        for hdoc in hookup_audit.get("p2dDocs", []):
+            hrp = hdoc.get("rel_path", "")
+            if not hrp.lower().endswith(".pdf"):
+                continue
+            abs_hpdf = strip_long_path(os.path.abspath(os.path.join(proj_dir, hrp)))
+            if not os.path.exists(long_path(abs_hpdf)):
+                continue
+            target_dim = float(hdoc.get("targetMaxDim") or 2600.0)
+            h_pages: List[Dict[str, Any]] = []
+            doc_h = pymupdf.open(long_path(abs_hpdf))
+            try:
+                for pspec in hdoc.get("pagesSpec", []):
+                    pno = int(pspec.get("page") or 1)
+                    if pno < 1 or pno > len(doc_h):
+                        continue
+                    rel_pg = _ensure_page_png(doc_h, abs_hpdf, pno, target_dim)
+                    if not rel_pg:
+                        continue
+                    h_pages.append({
+                        "page": pno,
+                        "pageRelPath": rel_pg,
+                        "hotspots": pspec.get("hotspots") or [],
+                    })
+            finally:
+                doc_h.close()
+            if h_pages:
+                hk_p2d_areas.append({
+                    "rel_path": hrp,
+                    "doc_code": hdoc.get("doc_code") or Path(hrp).stem,
+                    "doc_title": hdoc.get("doc_title") or "",
+                    "p2dGroup": hdoc.get("p2dGroup") or "03 · Típicos & Cotação (Tubing / Hook-up)",
+                    "orphanCount": sum(
+                        1 for p in h_pages for s in p.get("hotspots", [])
+                        if s.get("status") in ("FALTANDO", "A_MAIS", "FORA_SPEC", "ERRO_ZH")
+                    ),
+                    "interactivePages": h_pages,
+                })
+        hookup_audit["p2dAreas"] = hk_p2d_areas
+        hookup_audit.pop("p2dDocs", None)
 
     # Attach cropRelPath + pageRelPath + normBbox to all matching evidences in traceMatrix and crops on quantifiedBom
     for row in model.get("traceMatrix", []):
@@ -1876,11 +1961,19 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .mode-btn.active {{ background: #2563eb; border-color: #60a5fa; color: #fff; }}
   .bom7002-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 420px; min-height: 0; }}
   .bom7002-view.active {{ display: grid; }}
+  .hookup-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 430px; min-height: 0; }}
+  .hookup-view.active {{ display: grid; }}
+  .b-FALTANDO {{ background: #dc2626; }}
+  .b-A_MAIS, .b-FORA_SPEC, .b-ERRO_ZH {{ background: #ea580c; }}
+  .b-LINDE {{ background: #64748b; }}
+  .dot-FALTANDO {{ background: #dc2626; }}
+  .dot-A_MAIS, .dot-FORA_SPEC, .dot-ERRO_ZH {{ background: #ea580c; }}
+  .dot-LINDE {{ background: #64748b; }}
   .graph-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 380px; min-height: 0; }}
   .graph-view.active {{ display: grid; }}
   .plan2d-view {{ flex: 1; display: none; grid-template-columns: 280px 6px 1fr 6px 360px; min-height: 0; }}
   .plan2d-view.active {{ display: grid; }}
-  @media (max-width: 1100px) {{ .bom7002-view.active, .graph-view.active, .plan2d-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
+  @media (max-width: 1100px) {{ .bom7002-view.active, .hookup-view.active, .graph-view.active, .plan2d-view.active {{ grid-template-columns: 1fr; height: auto; }} }}
   .p2d-active-pill {{ font-size: 12px; font-weight: 700; color: #0f172a; background: #e0f2fe; border: 1px solid #93c5fd; border-radius: 6px; padding: 4px 9px; white-space: nowrap; }}
   .p2d-doc-sub {{ font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; display: block; margin-top: 1px; font-weight: 400; }}
   .p2d-viewport {{ flex: 1; position: relative; overflow: hidden; background: #1e293b; cursor: grab; user-select: none; min-height: 360px; }}
@@ -1895,6 +1988,9 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .p2d-spot.st-LAYOUT_ONLY {{ border-color: #ea580c; background: rgba(234, 88, 12, 0.16); }}
   .p2d-spot.st-LIST_ONLY {{ border-color: #2563eb; background: rgba(37, 99, 235, 0.12); }}
   .p2d-spot.st-SINGLE_DOC {{ border-color: #64748b; background: rgba(100, 116, 139, 0.12); }}
+  .p2d-spot.st-FALTANDO {{ border-color: #dc2626; background: rgba(220, 38, 38, 0.18); border-width: 1.5px; }}
+  .p2d-spot.st-A_MAIS, .p2d-spot.st-FORA_SPEC, .p2d-spot.st-ERRO_ZH {{ border-color: #ea580c; background: rgba(234, 88, 12, 0.18); border-width: 1.5px; }}
+  .p2d-spot.st-LINDE {{ border-color: #64748b; background: rgba(100, 116, 139, 0.16); border-style: dashed; }}
   .p2d-spot.st-CABLE, .p2d-spot.spot-CABLE {{ min-width: 0; min-height: 0; border-color: #7c3aed; background: rgba(124, 58, 237, 0.12); }}
   .b-CABLE, .dot-CABLE {{ background: #7c3aed; }}
   .p2d-spot.st-SECTION, .p2d-spot.spot-SECTION {{ min-width: 14px; min-height: 14px; border: 1.5px solid #0891b2; background: rgba(8, 145, 178, 0.16); border-radius: 999px; }}
@@ -1987,6 +2083,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   <div class="mode-switch">
     <button class="mode-btn active" data-mode="explorer">🌳 Explorador por Área</button>
     <button class="mode-btn" data-mode="bom7002">📋 Lista de Materiais (7002 + Quantidades)</button>
+    <button class="mode-btn" data-mode="hookup" id="hookupModeBtn">🔧 Tubing &amp; Mecânica</button>
     <button class="mode-btn" data-mode="graph">🕸️ Grafo de Links</button>
     <button class="mode-btn" data-mode="plan2d">🗺️ Planta 2D</button>
   </div>
@@ -2034,6 +2131,25 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   <aside class="pane">
     <div class="pane-head"><strong id="qDetailTitle">Detalhamento de Quantidades (&amp;CR-E-LB 7002)</strong></div>
     <div class="pane-body" id="qDetailPane"><div class="empty">Clique em qualquer item da tabela para ver a composição de quantidades por documento e validar.</div></div>
+  </aside>
+</div>
+<div class="hookup-view" id="hookupView">
+  <section class="pane">
+    <div class="q-toolbar" id="hkToolbar">
+      <button class="q-pill active" data-hkfilter="all">Todos (<span id="hkAllCount">0</span>)</button>
+      <button class="q-pill" data-hkfilter="FALTANDO">Faltando na Solo (<span id="hkMissCount">0</span>)</button>
+      <button class="q-pill" data-hkfilter="DIFF">A Mais / Fora Spec (<span id="hkDiffCount">0</span>)</button>
+      <button class="q-pill" data-hkfilter="OK">OK (<span id="hkOkCount">0</span>)</button>
+      <button class="q-pill" data-hkfilter="O2">Só Limpeza O2</button>
+      <input type="search" id="hkSearch" placeholder="Filtrar item, código Swagelok, lote, descrição..." style="flex:1;min-width:180px;">
+      <button class="export-btn" id="exportHkBtn">Exportar Tubing &amp; Mecânica (Excel)</button>
+    </div>
+    <div class="pane-body" style="padding:0;" id="hkTableWrap"></div>
+  </section>
+  <div class="pane-splitter" id="hookupSplitter" title="Arraste para redimensionar"></div>
+  <aside class="pane">
+    <div class="pane-head"><strong id="hkDetailTitle">Inspetor Tubing &amp; Mecânica (ZH vs Solo vs LP 1003)</strong></div>
+    <div class="pane-body" id="hkDetailPane"><div class="empty">Clique em qualquer item para ver a comparação Solo vs LP 1003 vs ZH 8001/8002 e saltar direto para o desenho 2D.</div></div>
   </aside>
 </div>
 <div class="graph-view" id="graphView">
@@ -2375,6 +2491,7 @@ function docDisciplineLabel(code) {{
   return "Outros";
 }}
 function areaGroupLabel(a) {{
+  if (a && a.p2dGroup) return a.p2dGroup;
   const parts = String(a.rel_path || "").replace(/\\\\/g, "/").split("/").filter(Boolean);
   const dirs = parts.slice(0, -1);
   const discSeg = dirs.find(d => /^\\d{2}\\.\\s+/.test(d)) || dirs.find(d => /(ELETRIC|INSTRUMENT|INCEND|TUBUL|CIVIL|ESTRUT|PROCESS|ARQUIT)/i.test(d));
@@ -3661,10 +3778,13 @@ document.querySelectorAll(".mode-btn").forEach(btn => {{
     const mode = btn.dataset.mode;
     document.querySelectorAll(".mode-btn").forEach(b => b.classList.toggle("active", b === btn));
     const isBom = mode === "bom7002";
+    const isHookup = mode === "hookup";
     const isGraph = mode === "graph";
     const isPlan = mode === "plan2d";
-    document.getElementById("explorerView").style.display = (!isBom && !isGraph && !isPlan) ? "grid" : "none";
+    document.getElementById("explorerView").style.display = (!isBom && !isHookup && !isGraph && !isPlan) ? "grid" : "none";
     document.getElementById("bom7002View").classList.toggle("active", isBom);
+    const hkV = document.getElementById("hookupView");
+    if (hkV) hkV.classList.toggle("active", isHookup);
     document.getElementById("graphView").classList.toggle("active", isGraph);
     document.getElementById("plan2dView").classList.toggle("active", isPlan);
     if (isBom) {{
@@ -3672,6 +3792,13 @@ document.querySelectorAll(".mode-btn").forEach(btn => {{
       if (!qSelectedCode) {{
         const first = getFilteredQuantRows()[0];
         if (first) {{ qSelectedCode = first.codigo; renderQuantTable(); renderQuantDetail(qSelectedCode); }}
+      }}
+    }}
+    if (isHookup) {{
+      renderHookupTable();
+      if (hkSelectedItem == null && hookupItems.length) {{
+        const first = getFilteredHookupRows()[0] || hookupItems[0];
+        if (first) {{ hkSelectedItem = first.item; renderHookupTable(); renderHookupDetail(first.item); }}
       }}
     }}
     if (isGraph) {{
@@ -4599,8 +4726,201 @@ document.addEventListener("click", (e) => {{
   }}
 }});
 
+// ---- Tubing & Mecânica (Hook-up Audit: ZH 8001/8002 vs Solo PDF vs LP 1003) ----
+const hookupAudit = MODEL.hookupAudit || null;
+const hookupItems = (hookupAudit && Array.isArray(hookupAudit.items)) ? hookupAudit.items : [];
+const hookupByItem = new Map(hookupItems.map(x => [x.item, x]));
+const hookupModeBtn = document.getElementById("hookupModeBtn");
+if (hookupModeBtn && !hookupItems.length) hookupModeBtn.style.display = "none";
+
+let hkFilter = "all";
+let hkSelectedItem = null;
+
+if (hookupAudit && hookupAudit.summary) {{
+  const s = hookupAudit.summary;
+  const setTxt = (id, v) => {{ const el = document.getElementById(id); if (el) el.textContent = String(v); }};
+  setTxt("hkAllCount", s.totalItems || hookupItems.length);
+  setTxt("hkMissCount", s.missingCount || 0);
+  setTxt("hkDiffCount", s.overOrSpecCount || 0);
+  setTxt("hkOkCount", s.okCount || 0);
+}}
+
+function getFilteredHookupRows() {{
+  const q = (document.getElementById("hkSearch") && document.getElementById("hkSearch").value) || "";
+  return hookupItems.filter(it => {{
+    if (hkFilter === "FALTANDO" && it.status !== "FALTANDO") return false;
+    if (hkFilter === "DIFF" && !["A_MAIS", "FORA_SPEC", "ERRO_ZH"].includes(it.status)) return false;
+    if (hkFilter === "OK" && it.status !== "OK") return false;
+    if (hkFilter === "O2" && !it.o2Clean) return false;
+    if (q && !matchesQuery(`${{it.item}} ${{it.lote}} ${{it.code}} ${{it.desc}} ${{it.lpItem}} ${{it.status}} ${{it.note}}`, q)) return false;
+    return true;
+  }});
+}}
+
+function hkStatusLabel(st) {{
+  const map = {{
+    OK: "OK",
+    FALTANDO: "FALTANDO SOLO",
+    A_MAIS: "A MAIS SOLO",
+    FORA_SPEC: "FORA SPEC",
+    ERRO_ZH: "ERRO ZH",
+    LINDE: "FORN. LINDE",
+  }};
+  return map[st] || st;
+}}
+
+function renderHookupTable() {{
+  const wrap = document.getElementById("hkTableWrap");
+  if (!wrap) return;
+  const rows = getFilteredHookupRows();
+  if (!rows.length) {{
+    wrap.innerHTML = '<div class="empty">Nenhum item encontrado para o filtro atual.</div>';
+    return;
+  }}
+  const fmtN = (v) => Number(v || 0).toLocaleString("pt-BR", {{ maximumFractionDigits: 2 }});
+  const trs = rows.map(it => {{
+    const sel = it.item === hkSelectedItem ? "selected" : "";
+    const dCls = it.delta < 0 ? "color:#dc2626" : (it.delta > 0 ? "color:#ea580c" : "color:#16a34a");
+    const dStr = it.delta === 0 ? "0" : (it.delta > 0 ? `+${{fmtN(it.delta)}}` : fmtN(it.delta));
+    return `<tr class="${{sel}}" data-hk-item="${{it.item}}">
+      <td class="num">${{it.item}}</td>
+      <td><span class="muted" style="font-size:11px">${{esc(it.lote)}}</span></td>
+      <td><code>${{esc(it.code)}}</code></td>
+      <td title="${{esc(it.desc)}}">${{esc(it.desc)}}</td>
+      <td>${{esc(it.unit)}}</td>
+      <td class="num">${{fmtN(it.qtdSolo)}}</td>
+      <td class="num muted">${{fmtN(it.qtdLp1003)}}</td>
+      <td class="num">${{fmtN(it.qtdZh)}}</td>
+      <td class="num" style="${{dCls}}">${{dStr}}</td>
+      <td class="num"><strong>${{fmtN(it.qtdCompra)}}</strong></td>
+      <td><span class="badge b-${{esc(it.status)}}">${{esc(hkStatusLabel(it.status))}}</span></td>
+    </tr>`;
+  }}).join("");
+  wrap.innerHTML = `<table class="q-table" style="min-width:1040px">
+    <thead><tr>
+      <th style="width:42px">#</th>
+      <th style="width:145px">Lote</th>
+      <th style="width:165px">Código Ref.</th>
+      <th>Descrição Técnica</th>
+      <th style="width:40px">Un</th>
+      <th style="width:74px" class="num">Solo PDF</th>
+      <th style="width:68px" class="num">LP 1003</th>
+      <th style="width:72px" class="num">Projeto ZH</th>
+      <th style="width:72px" class="num">Δ (S−ZH)</th>
+      <th style="width:76px" class="num">Compra</th>
+      <th style="width:112px">Status</th>
+    </tr></thead>
+    <tbody>${{trs}}</tbody>
+  </table>`;
+}}
+
+function renderHookupDetail(itemNum) {{
+  const it = hookupByItem.get(Number(itemNum));
+  const titleEl = document.getElementById("hkDetailTitle");
+  const pane = document.getElementById("hkDetailPane");
+  if (!pane) return;
+  if (!it) {{
+    if (titleEl) titleEl.textContent = "Inspetor Tubing & Mecânica";
+    pane.innerHTML = '<div class="empty">Selecione um item da tabela.</div>';
+    return;
+  }}
+  if (titleEl) titleEl.textContent = `Item #${{it.item}} · ${{it.code}}`;
+  const fmtN = (v) => Number(v || 0).toLocaleString("pt-BR", {{ maximumFractionDigits: 2 }});
+  const dStr = it.delta === 0 ? "0" : (it.delta > 0 ? `+${{fmtN(it.delta)}}` : fmtN(it.delta));
+  const o2Badge = it.o2Clean
+    ? '<span class="badge b-FALTANDO">LIMPEZA O2 (ASTM G93 / LS 034-60X)</span>'
+    : '<span class="badge b-LINDE">SEM LIMPEZA O2</span>';
+  const areasHtml = Object.entries(it.areas || {{}}).map(([k, v]) =>
+    `<span class="chip"><strong>${{esc(k)}}</strong>: ${{fmtN(v)}} ${{esc(it.unit)}}</span>`
+  ).join("");
+  const zhHtml = (it.zhRefs || []).map(r => `
+    <div class="ev-item">
+      <div class="ev-head">
+        <div><strong>${{esc(r.shortDoc)}} · p.${{r.page}}</strong> <span class="muted">(Item #${{r.bomItem}})</span></div>
+        <button type="button" class="btn-link" data-hk-goto2d="${{esc(r.relPath)}}" data-hk-page="${{r.page}}" data-hk-tag="${{esc(it.spotTag)}}">🗺️ Ver no 2D (p.${{r.page}})</button>
+      </div>
+      <div class="ev-snip">Parcial: <strong>${{esc(r.parcial)}}</strong> · Geral: <strong>${{esc(r.geral)}}</strong>${{r.tags && r.tags.length ? ` · TAGs: <code>${{esc(r.tags.slice(0, 6).join(", "))}}</code>` : ""}}</div>
+    </div>`).join("");
+  const soloHtml = (it.soloRefs || []).map(s => `
+    <div class="ev-item">
+      <div class="ev-head">
+        <div><strong>PDF Solo · Item #${{s.itemNo}}</strong> <span class="muted">(p.${{s.page}})</span></div>
+        <button type="button" class="btn-link" data-hk-goto2d="${{esc(s.relPath)}}" data-hk-page="${{s.page}}" data-hk-tag="${{esc(it.spotTag)}}">🗺️ Ver Cotação 2D (p.${{s.page}})</button>
+      </div>
+      <div class="ev-snip"><code>${{esc(s.codeRaw)}}</code> · Qtd cotada: <strong>${{fmtN(s.qty)}} ${{esc(it.unit)}}</strong></div>
+    </div>`).join("");
+  pane.innerHTML = `
+    <div class="card">
+      <h2><span>#${{it.item}} · ${{esc(it.code)}}</span><span class="badge b-${{esc(it.status)}}">${{esc(hkStatusLabel(it.status))}}</span></h2>
+      <div style="margin:6px 0">${{o2Badge}} <span class="pill-meta">${{esc(it.lote)}}</span> <span class="pill-meta">LP 1003: ${{esc(it.lpItem)}}</span></div>
+      <div style="font-size:12.5px;margin-top:6px">${{esc(it.desc)}}</div>
+      <div class="flow" style="margin-top:10px;grid-template-columns:repeat(4,1fr)">
+        <div class="flow-box"><div class="fl-lbl">PDF Solo</div><div style="font-size:15px;font-weight:700">${{fmtN(it.qtdSolo)}} ${{esc(it.unit)}}</div></div>
+        <div class="flow-box"><div class="fl-lbl">LP 1003</div><div style="font-size:15px;font-weight:700;color:#64748b">${{fmtN(it.qtdLp1003)}} ${{esc(it.unit)}}</div></div>
+        <div class="flow-box"><div class="fl-lbl">Projeto ZH</div><div style="font-size:15px;font-weight:700">${{fmtN(it.qtdZh)}} ${{esc(it.unit)}}</div></div>
+        <div class="flow-box"><div class="fl-lbl">Compra Rec.</div><div style="font-size:15px;font-weight:700;color:#1d4ed8">${{fmtN(it.qtdCompra)}} ${{esc(it.unit)}}</div></div>
+      </div>
+      <div style="margin-top:8px;padding:8px;border-radius:6px;background:#fefce8;border:1px solid #fde047;color:#713f12;font-size:12px">
+        <strong>Δ (Solo − ZH) = ${{dStr}} ${{esc(it.unit)}}</strong> · ${{esc(it.note)}}
+      </div>
+    </div>
+    ${{areasHtml ? `<div class="card"><h3>Rateio por Área (LP 1003)</h3><div>${{areasHtml}}</div></div>` : ""}}
+    <div class="card">
+      <h3>Desenhos Típicos ZH 8001 / ZH 8002 (${{(it.zhRefs || []).length}})</h3>
+      ${{zhHtml || '<div class="muted">Item de especificação SD 1001 / complemento de montagem (sem linha direta na tabela BOM de ZH).</div>'}}
+    </div>
+    <div class="card">
+      <h3>Cotação Terceiros — PDF Solo (${{(it.soloRefs || []).length}})</h3>
+      ${{soloHtml || '<div class="muted" style="color:#dc2626">Ausente na cotação Solo Engenharia (0 cotado).</div>'}}
+    </div>`;
+}}
+
+document.querySelectorAll(".q-pill[data-hkfilter]").forEach(btn => {{
+  btn.addEventListener("click", () => {{
+    hkFilter = btn.dataset.hkfilter || "all";
+    document.querySelectorAll(".q-pill[data-hkfilter]").forEach(b => b.classList.toggle("active", b === btn));
+    renderHookupTable();
+  }});
+}});
+const hkSearchEl = document.getElementById("hkSearch");
+if (hkSearchEl) hkSearchEl.addEventListener("input", renderHookupTable);
+const hkWrapEl = document.getElementById("hkTableWrap");
+if (hkWrapEl) {{
+  hkWrapEl.addEventListener("click", (e) => {{
+    const tr = e.target.closest("tr[data-hk-item]");
+    if (!tr) return;
+    hkSelectedItem = Number(tr.dataset.hkItem);
+    renderHookupTable();
+    renderHookupDetail(hkSelectedItem);
+  }});
+}}
+const hkDetailEl = document.getElementById("hkDetailPane");
+if (hkDetailEl) {{
+  hkDetailEl.addEventListener("click", (e) => {{
+    const btn = e.target.closest("[data-hk-goto2d]");
+    if (!btn) return;
+    p2dState.selectedKind = "hookup";
+    openInPlan2d(btn.dataset.hkGoto2d, Number(btn.dataset.hkPage || 1), btn.dataset.hkTag || "");
+  }});
+}}
+const exportHkBtn = document.getElementById("exportHkBtn");
+if (exportHkBtn) {{
+  exportHkBtn.addEventListener("click", () => {{
+    const cols = ["Item", "Lote", "Item LP 1003", "Código Ref.", "Descrição", "Limpeza O2", "Un", "Qtd PDF Solo", "Qtd LP 1003", "Qtd Projeto ZH", "Delta (Solo-ZH)", "Qtd Compra", "Status", "Observação"];
+    const rows = getFilteredHookupRows().map(it => [
+      it.item, it.lote, it.lpItem, it.code, it.desc, it.o2Clean ? "SIM" : "NÃO", it.unit,
+      it.qtdSolo, it.qtdLp1003, it.qtdZh, it.delta, it.qtdCompra, hkStatusLabel(it.status), it.note
+    ]);
+    const blob = buildStyledXlsx("Tubing_Mecanica", cols, rows);
+    downloadBlob(blob, `tubing_mecanica_auditoria_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.xlsx`);
+  }});
+}}
+
 // ---- Interactive 2D Navigable Plan Viewer (Mini-Navisworks 2D) ----
-const p2dAreas = areas.filter(a => Array.isArray(a.interactivePages) && a.interactivePages.length > 0);
+const p2dAreas = [
+  ...areas.filter(a => Array.isArray(a.interactivePages) && a.interactivePages.length > 0),
+  ...((hookupAudit && Array.isArray(hookupAudit.p2dAreas)) ? hookupAudit.p2dAreas : []).filter(a => Array.isArray(a.interactivePages) && a.interactivePages.length > 0),
+];
 const p2dState = {{
   inited: false,
   areaRel: null,
@@ -4740,6 +5060,40 @@ function renderPlanDetail() {{
   if (p2dState.selectedTag) {{
     const spot = (pg.hotspots || []).find((h, i) => h.tag === p2dState.selectedTag && (p2dState.selectedSpotIdx < 0 || i === p2dState.selectedSpotIdx))
       || (pg.hotspots || []).find(h => h.tag === p2dState.selectedTag);
+    const isHookupSel = (p2dState.selectedKind === "hookup" || (spot && spot.kind === "hookup"));
+    if (isHookupSel && spot && spot.hookupItem && hookupByItem.has(Number(spot.hookupItem))) {{
+      const it = hookupByItem.get(Number(spot.hookupItem));
+      const fmtN = (v) => Number(v || 0).toLocaleString("pt-BR", {{ maximumFractionDigits: 2 }});
+      const dStr = it.delta === 0 ? "0" : (it.delta > 0 ? `+${{fmtN(it.delta)}}` : fmtN(it.delta));
+      if (titleEl) titleEl.textContent = `Tubing / Hook-up · #${{it.item}} ${{it.code}}`;
+      const pdfHref = pdfPageUrl(a.rel_path, a.fileUri, pg.page, (spot && spot.bbox) || "");
+      const zhChips = (it.zhRefs || []).map(r =>
+        `<button type="button" class="chip" data-p2d-goto-area="${{esc(r.relPath)}}" data-p2d-goto-page="${{r.page}}" data-p2d-goto-tag="${{esc(it.spotTag)}}" data-p2d-goto-kind="hookup">📐 <strong>${{esc(r.shortDoc)}} p.${{r.page}}</strong> <span class="muted">${{esc(r.geral)}}</span></button>`
+      ).join("");
+      const soloChips = (it.soloRefs || []).map(s =>
+        `<button type="button" class="chip" data-p2d-goto-area="${{esc(s.relPath)}}" data-p2d-goto-page="${{s.page}}" data-p2d-goto-tag="${{esc(it.spotTag)}}" data-p2d-goto-kind="hookup">🧾 <strong>Solo #${{s.itemNo}} p.${{s.page}}</strong> <span class="muted">${{fmtN(s.qty)}} ${{esc(it.unit)}}</span></button>`
+      ).join("");
+      pane.innerHTML = `
+        <div class="card">
+          <h2><span>#${{it.item}} · ${{esc(it.code)}}</span><span class="badge b-${{esc(it.status)}}">${{esc(hkStatusLabel(it.status))}}</span></h2>
+          <div style="font-size:12px;margin-top:4px">${{esc(it.desc)}}</div>
+          <div class="flow" style="margin-top:9px;grid-template-columns:repeat(4,1fr)">
+            <div class="flow-box"><div class="fl-lbl">Solo PDF</div><strong>${{fmtN(it.qtdSolo)}}</strong></div>
+            <div class="flow-box"><div class="fl-lbl">LP 1003</div><strong>${{fmtN(it.qtdLp1003)}}</strong></div>
+            <div class="flow-box"><div class="fl-lbl">Projeto ZH</div><strong>${{fmtN(it.qtdZh)}}</strong></div>
+            <div class="flow-box"><div class="fl-lbl">Compra</div><strong style="color:#1d4ed8">${{fmtN(it.qtdCompra)}}</strong></div>
+          </div>
+          <div style="margin-top:8px;padding:7px;border-radius:6px;background:#fefce8;border:1px solid #fde047;color:#713f12;font-size:11.5px"><strong>Δ (Solo − ZH) = ${{dStr}} ${{esc(it.unit)}}</strong> · ${{esc(it.note)}}</div>
+          <div style="margin-top:9px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${{pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg.page)}})</a>` : ""}}
+            <button type="button" class="crumb-back" data-p2d-jump="hookup" data-p2d-id="${{it.item}}">🔧 Ver na Tabela Tubing</button>
+            <button type="button" class="crumb-back" data-p2d-clear="1">← Folha</button>
+          </div>
+        </div>
+        ${{zhChips ? `<div class="card"><h3>Típicos ZH (${{(it.zhRefs || []).length}})</h3><div>${{zhChips}}</div></div>` : ""}}
+        ${{soloChips ? `<div class="card"><h3>Cotação Solo (${{(it.soloRefs || []).length}})</h3><div>${{soloChips}}</div></div>` : '<div class="card"><h3>Cotação Solo</h3><div class="muted" style="color:#dc2626">Item ausente na cotação Solo Engenharia.</div></div>'}}`;
+      return;
+    }}
     const isSectionSel = (p2dState.selectedKind === "section" || (spot && spot.kind === "section"));
     if (isSectionSel) {{
       const back = p2dState.sectionBack;
@@ -5290,6 +5644,12 @@ function ensurePlan2dInit() {{
         if (b) b.click();
         renderQuantTable();
         renderQuantDetail(gid);
+      }} else if (tp === "hookup") {{
+        hkSelectedItem = Number(gid);
+        const b = document.querySelector('.mode-btn[data-mode="hookup"]');
+        if (b) b.click();
+        renderHookupTable();
+        renderHookupDetail(hkSelectedItem);
       }} else if (tp === "graph") {{
         const b = document.querySelector('.mode-btn[data-mode="graph"]');
         if (b) b.click();
@@ -5335,6 +5695,10 @@ bindSplitter("expSplitRight", (cx, vw) => {{
 bindSplitter("bomSplitter", (cx, vw) => {{
   bomRightW = Math.round(Math.max(280, Math.min(vw * 0.75, vw - cx)));
   document.getElementById("bom7002View").style.gridTemplateColumns = `1fr 6px ${{bomRightW}}px`;
+}});
+bindSplitter("hookupSplitter", (cx, vw) => {{
+  const w = Math.round(Math.max(280, Math.min(vw * 0.75, vw - cx)));
+  document.getElementById("hookupView").style.gridTemplateColumns = `1fr 6px ${{w}}px`;
 }});
 bindSplitter("graphSplitter", (cx, vw) => {{
   graphRightW = Math.round(Math.max(260, Math.min(vw * 0.65, vw - cx)));

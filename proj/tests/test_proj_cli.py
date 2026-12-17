@@ -1716,6 +1716,141 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertGreaterEqual(len(sec_spots), 1)
             self.assertEqual(sec_spots[0]["targetPage"], 1)
 
+    def test_zero_annot_pdf_enriched_from_same_rev_dwg_shx_plot(self) -> None:
+        """0-annot Rev 2.0 PDF with same-rev .dwg sibling gets exact Rev 2.0 SHX coords instead of stale Rev 1.0."""
+        from unittest.mock import patch
+        from proj_cli.dwg_provider import _iso_paper_for_pdf_rect
+
+        self.assertEqual(_iso_paper_for_pdf_rect(2384.0, 1684.0), ("ISO full bleed A1 (841.00 x 594.00 MM)", "L"))
+        self.assertEqual(_iso_paper_for_pdf_rect(595.0, 842.0), ("ISO full bleed A4 (297.00 x 210.00 MM)", "P"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj_dir = root / "dwg_shx_proj"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+
+            # Rev 1.0 (EMISSAO-A) with OLD y=100..120
+            p_old = proj_dir / "05. INSTRUMENTACAO" / "EMISSAO-A" / "&CR-J-ZC 8006 (PT)_1.0.pdf"
+            p_old.parent.mkdir(parents=True, exist_ok=True)
+            d1 = pymupdf.open()
+            pg1 = d1.new_page(width=1200, height=800)
+            pg1.add_freetext_annot(pymupdf.Rect(100, 100, 180, 120), "PT-8305")
+            d1.save(str(p_old))
+            d1.close()
+
+            # Rev 2.0 (EMISSAO-B) plotted with PDFSHX=0 (0 annots) + same-rev .dwg sibling
+            p_new = proj_dir / "05. INSTRUMENTACAO" / "EMISSAO-B" / "&CR-J-ZC 8006 (PT)_2.0.pdf"
+            p_new.parent.mkdir(parents=True, exist_ok=True)
+            d2 = pymupdf.open()
+            d2.new_page(width=1200, height=800)
+            d2.save(str(p_new))
+            d2.close()
+            p_dwg = p_new.with_suffix(".dwg")
+            p_dwg.write_bytes(b"AC1032_DUMMY_DWG_REV2")
+
+            # Synthetic SHX-plotted PDF representing Rev 2.0 DWG output (shifted y=320..340 inside rev cloud + new tag)
+            plotted_pdf = root / "plotted_r2.pdf"
+            dp = pymupdf.open()
+            pgp = dp.new_page(width=1200, height=800)
+            pgp.add_freetext_annot(pymupdf.Rect(100, 320, 180, 340), "PT-8305")
+            pgp.add_freetext_annot(pymupdf.Rect(220, 400, 320, 420), "AE-0830")
+            dp.save(str(plotted_pdf))
+            dp.close()
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            with patch("proj_cli.db.plot_dwg_shx_pdf", return_value=(str(plotted_pdf), "")) as mock_plot:
+                stats = index_project(str(proj_dir), str(db_path), workers=1)
+                self.assertEqual(mock_plot.call_count, 1)
+                self.assertEqual(stats["shxEnrichedFromDwg"], 1)
+
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                frow = conn.execute(
+                    "SELECT annots FROM files WHERE is_latest = 1 AND ext = '.pdf' AND doc_code = '&CR-J-ZC 8006'"
+                ).fetchone()
+                self.assertEqual(frow["annots"], 2)
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope=None,
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            area = next(a for a in model["areasSummary"] if a["doc_code"] == "&CR-J-ZC 8006")
+            self.assertIsNone(area.get("annotFallbackRev"))
+            spots = {h["tag"]: h for h in area["interactivePages"][0]["hotspots"]}
+            self.assertIn("PT-8305", spots)
+            self.assertIn("AE-0830", spots)
+            # Must use Rev 2.0 shifted y=320/800=0.40, NOT stale Rev 1.0 y=100/800=0.125
+            self.assertGreater(spots["PT-8305"]["normBbox"][1], 0.35)
+
+    def test_ctt_cp_cr_cables_pnl_tags_and_prose_filter_on_2d_plan(self) -> None:
+        """CTT/CP/CR/CBP cables + PNL-* panel tags are boxed; long prose descriptions are excluded."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj_dir = root / "coverage_proj"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+
+            p_pdf = proj_dir / "05. INSTRUMENTACAO" / "&CR-J-ZC 8004 (PT)_2.0.pdf"
+            p_pdf.parent.mkdir(parents=True, exist_ok=True)
+            doc = pymupdf.open()
+            pg = doc.new_page(width=1200, height=800)
+            # Cables that previously had no box
+            pg.add_freetext_annot(pymupdf.Rect(100, 100, 200, 120), "CTT-TE3616-1")
+            pg.add_freetext_annot(pymupdf.Rect(100, 130, 180, 150), "CTT-TE65")
+            pg.add_freetext_annot(pymupdf.Rect(100, 160, 200, 180), "CP-XSHH3801")
+            pg.add_freetext_annot(pymupdf.Rect(100, 190, 190, 210), "CR-FV1-P1")
+            pg.add_freetext_annot(pymupdf.Rect(100, 220, 190, 240), "CBP-TE1610")
+            # Panel tags that previously missed inst_tag regex
+            pg.add_freetext_annot(pymupdf.Rect(300, 100, 400, 120), "PNL-RM1601A")
+            pg.add_freetext_annot(pymupdf.Rect(300, 130, 400, 150), "PNL-RM1601B")
+            # Long prose descriptions that MUST NOT produce full-sentence tag boxes
+            pg.add_freetext_annot(pymupdf.Rect(500, 100, 820, 120), "PAINEL DE SELAGEM DA BOMBA RM-1601A")
+            pg.add_freetext_annot(pymupdf.Rect(500, 130, 800, 150), "BOTOEIRA DE ABERTURA DA QV-1680")
+            doc.save(str(p_pdf))
+            doc.close()
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope=None,
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            area = next(a for a in model["areasSummary"] if a["doc_code"] == "&CR-J-ZC 8004")
+            spots = {h["tag"]: h for h in area["interactivePages"][0]["hotspots"]}
+
+            for cable_tag in ("CTT-TE3616-1", "CTT-TE65", "CP-XSHH3801", "CR-FV1-P1", "CBP-TE1610"):
+                self.assertIn(cable_tag, spots)
+                self.assertEqual(spots[cable_tag]["kind"], "orphan_cable")
+
+            self.assertIn("PNL-RM1601A", spots)
+            self.assertIn("PNL-RM1601B", spots)
+            self.assertEqual(spots["PNL-RM1601A"]["kind"], "inst")
+            self.assertEqual(spots["PNL-RM1601B"]["kind"], "inst")
+
+            # Prose descriptions must NOT emit hotspots for embedded RM-1601A / QV-1680
+            self.assertNotIn("RM-1601A", spots)
+            self.assertNotIn("QV-1680", spots)
+
 
 if __name__ == "__main__":
     unittest.main()

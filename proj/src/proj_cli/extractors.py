@@ -25,7 +25,7 @@ TAG_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     (
         "inst_tag",
         re.compile(
-            r"\b(?:[A-Z]{2,5}-\d{3,5}[A-Z0-9/\-]{0,6}|(?:JB|JBE|SK|PNL|MCC|EL|ES|PT|PIT|TT|TIT|FT|FIT|LT|LIT|AT|AIT|XV|FV|PV|TV|LV|PSV|PRV|PI|TI|LI|FI|ZSC|ZSO|ZS|HV|SV|SDV|BDV|YIC|UIC|GC|AE|FE|TE|LE|PE|TSH|PSH|LSH|FSH|TSL|PSL|LSL|FSL)[-_]?\d{3,5}[A-Z]?)\b"
+            r"\b(?:(?:PNL|JBE|JBD|JB|MCC|SK)-[A-Z]{1,4}\d{3,5}[A-Z]?|[A-Z]{2,5}-\d{3,5}[A-Z0-9/\-]{0,6}|(?:JB|JBE|JBD|SK|PNL|MCC|EL|ES|PT|PIT|TT|TIT|FT|FIT|LT|LIT|AT|AIT|XV|FV|PV|TV|LV|PSV|PRV|PI|TI|LI|FI|ZSC|ZSO|ZS|HV|SV|SDV|BDV|YIC|UIC|GC|AE|FE|TE|LE|PE|TSH|PSH|LSH|FSH|TSL|PSL|LSL|FSL)[-_]?\d{3,5}[A-Z]?)\b"
         ),
     ),
 ]
