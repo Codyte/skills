@@ -176,7 +176,7 @@ def build_report_model(
     scope: Optional[str] = None,
     memorial_path: Optional[str] = None,
     latest_only: bool = True,
-    max_tags: int = 500,
+    max_tags: int = 2000,
 ) -> Dict[str, Any]:
     """Build the canonical Intermediate Representation (IR) for any indexed project."""
     profile = load_profile(profile_name, conn)
@@ -1502,6 +1502,190 @@ def _render_evidence_crops(
                     seen_spots.add(dedup_k)
                     seen_centers.add(ctr)
                     hotspots.append(ex_spot)
+
+                # Detect PLANTA CHAVE area numbers (510, 511, 600, 610..614) in right-hand title block and link them
+                if "_keyplan_map" not in locals():
+                    _kp_suffix_to_num = {
+                        "1": "510", "2": "511", "3": "600", "4": "610",
+                        "5": "611", "6": "612", "7": "613", "8": "614",
+                    }
+                    _keyplan_map: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+                    for _ar in model.get("areasSummary", []):
+                        _dc = (_ar.get("doc_code") or "").upper()
+                        _m_kp = re.search(r"&CR-([EJ])-ZC\s*[78]00([1-8])\b", _dc)
+                        if _m_kp:
+                            _disc, _dig = _m_kp.group(1), _m_kp.group(2)
+                            _anum = _kp_suffix_to_num.get(_dig, "")
+                            if _anum:
+                                _keyplan_map[(_disc, _anum)] = (
+                                    _ar.get("rel_path", ""),
+                                    _ar.get("doc_code", ""),
+                                    _ar.get("doc_title", ""),
+                                )
+                _cur_dc = (area.get("doc_code") or "").upper()
+                _m_cur_d = re.search(r"&CR-([EJ])-", _cur_dc)
+                _cur_disc = _m_cur_d.group(1) if _m_cur_d else "J"
+                _pg_kp = doc[pno - 1]
+                _kp_pw, _kp_ph = (_pg_kp.rect.width or 1.0), (_pg_kp.rect.height or 1.0)
+                _kp_rm = _pg_kp.rotation_matrix if _pg_kp.rotation else pymupdf.Matrix(1, 0, 0, 1, 0, 0)
+                _kp_seen: Set[str] = set()
+                _kp_cands: List[Tuple[str, pymupdf.Rect]] = []
+                for _w in _pg_kp.get_text("words"):
+                    if _w[4] in ("510", "511", "600", "610", "611", "612", "613", "614"):
+                        _wr = pymupdf.Rect(_w[0], _w[1], _w[2], _w[3])
+                        if _pg_kp.rotation:
+                            _wr = _wr * _kp_rm
+                        _kp_cands.append((_w[4], _wr))
+                if not _kp_cands:
+                    for _a in (_pg_kp.annots() or []):
+                        _ac = ((_a.info or {}).get("content") or "").strip()
+                        if _ac in ("510", "511", "600", "610", "611", "612", "613", "614"):
+                            _ar_rc = (_a.rect * _kp_rm) if _pg_kp.rotation else pymupdf.Rect(_a.rect)
+                            _kp_cands.append((_ac, _ar_rc))
+                for _anum, _krc in _kp_cands:
+                    if _anum in _kp_seen:
+                        continue
+                    _nx0 = (_krc.x0 - _pg_kp.rect.x0) / _kp_pw
+                    _ny0 = (_krc.y0 - _pg_kp.rect.y0) / _kp_ph
+                    _nx1 = (_krc.x1 - _pg_kp.rect.x0) / _kp_pw
+                    _ny1 = (_krc.y1 - _pg_kp.rect.y0) / _kp_ph
+                    # Planta Chave sits in the right-hand title block (x >= 0.78, y in 0.54..0.88)
+                    if not (0.78 <= _nx0 <= 0.99 and 0.54 <= _ny0 <= 0.88):
+                        continue
+                    _tgt = _keyplan_map.get((_cur_disc, _anum)) or _keyplan_map.get(("J", _anum))
+                    if not _tgt or not _tgt[0]:
+                        continue
+                    _kp_seen.add(_anum)
+                    _pad_x, _pad_y = 0.008, 0.006
+                    _kp_nb = [
+                        round(max(0.0, _nx0 - _pad_x), 5),
+                        round(max(0.0, _ny0 - _pad_y), 5),
+                        round(min(1.0, _nx1 + _pad_x), 5),
+                        round(min(1.0, _ny1 + _pad_y), 5),
+                    ]
+                    hotspots.append({
+                        "tag": f"ÁREA {_anum}",
+                        "kind": "keyplan",
+                        "status": "SECTION",
+                        "targetAreaRel": _tgt[0],
+                        "targetDocCode": _tgt[1],
+                        "meaning": f"Planta Chave · Abrir {_tgt[1]} ({_tgt[2]})",
+                        "normBbox": _kp_nb,
+                        "bbox": f"{_krc.x0:.1f},{_krc.y0:.1f},{_krc.x1:.1f},{_krc.y1:.1f}",
+                    })
+
+                # Resolve numbered instrument balloons (e.g. (1)..(12) in CORTE F-F) via INSTRUMENTO | No. table
+                if "_balloon_map_by_area" not in locals():
+                    _balloon_map_by_area: Dict[str, Tuple[Dict[int, Tuple[str, str]], Optional[str]]] = {}
+                _b_key = area.get("rel_path", "")
+                if _b_key not in _balloon_map_by_area:
+                    _b_src_doc = bbox_doc
+                    _b_extra_path: Optional[str] = None
+                    _has_b_ann = any(any(bbox_doc[_i].annots() or []) for _i in range(len(bbox_doc)))
+                    if not _has_b_ann and conn is not None and area.get("doc_code"):
+                        _cand_rows = conn.execute(
+                            """
+                            SELECT rel_path FROM files
+                            WHERE doc_code = ? AND lower(ext) = '.pdf' AND pages = ?
+                            ORDER BY rev_num DESC, annots DESC
+                            """,
+                            (area.get("doc_code", ""), len(doc)),
+                        ).fetchall()
+                        for _cr in _cand_rows:
+                            _fb_abs = strip_long_path(os.path.abspath(os.path.join(proj_dir, _cr["rel_path"])))
+                            if not os.path.exists(long_path(_fb_abs)):
+                                continue
+                            _tmp_d = pymupdf.open(long_path(_fb_abs))
+                            if any(any(_tmp_d[_i].annots() or []) for _i in range(len(_tmp_d))):
+                                _b_extra_path = _fb_abs
+                                _b_src_doc = _tmp_d
+                                break
+                            _tmp_d.close()
+                    _bmap: Dict[int, Tuple[str, str]] = {}
+                    try:
+                        for _bp in range(len(_b_src_doc)):
+                            _bpg = _b_src_doc[_bp]
+                            _bann = [
+                                (_ba.rect.y0, _ba.rect.x0, re.sub(r"\s+", " ", (_ba.info or {}).get("content", "")).strip())
+                                for _ba in (_bpg.annots() or [])
+                                if (_ba.info or {}).get("content", "").strip()
+                            ]
+                            _has_no = any(_x[2].upper() in ("NO.", "N°", "Nº") and _x[1] > 1800 for _x in _bann)
+                            _has_in = any(_x[2].upper() == "INSTRUMENTO" and _x[1] > 1800 for _x in _bann)
+                            if not (_has_no and _has_in):
+                                continue
+                            _yh = min(_x[0] for _x in _bann if _x[2].upper() == "INSTRUMENTO" and _x[1] > 1800)
+                            _ye = min(
+                                [_x[0] for _x in _bann if _x[2].upper() == "LEGENDA" and _x[1] > 1800 and _x[0] > _yh],
+                                default=640.0,
+                            )
+                            _rann = sorted(
+                                [_x for _x in _bann if (_yh + 12) <= _x[0] < (_ye - 4) and _x[1] > 1820],
+                                key=lambda _t: (_t[0], _t[1]),
+                            )
+                            _brows: List[List[Any]] = []
+                            for _x in _rann:
+                                if _brows and abs(_x[0] - _brows[-1][0]) <= 10:
+                                    _brows[-1][1].append(_x)
+                                else:
+                                    _brows.append([_x[0], [_x]])
+                            for _, _grp in _brows:
+                                _grp.sort(key=lambda _t: _t[1])
+                                _btg = " ".join(_x[2] for _x in _grp if _x[1] < 1950).strip()
+                                _bno = " ".join(_x[2] for _x in _grp if 1950 <= _x[1] < 1990).strip()
+                                _bds = " ".join(_x[2] for _x in _grp if 1990 <= _x[1] < 2170).strip()
+                                if _bno.isdigit() and _btg:
+                                    _bmap[int(_bno)] = (_btg.upper(), _bds)
+                    finally:
+                        if _b_src_doc is not bbox_doc:
+                            _b_src_doc.close()
+                    _balloon_map_by_area[_b_key] = (_bmap, _b_extra_path)
+                _cur_bmap, _b_extra_path = _balloon_map_by_area.get(_b_key, ({}, None))
+                if _cur_bmap:
+                    _b_doc2 = pymupdf.open(long_path(_b_extra_path)) if _b_extra_path else bbox_doc
+                    try:
+                        if 1 <= pno <= len(_b_doc2):
+                            _bpg2 = _b_doc2[pno - 1]
+                            _bpw, _bph = (_bpg2.rect.width or 1.0), (_bpg2.rect.height or 1.0)
+                            _trace_status_by_tag = {
+                                str(r.get("tag", "")).upper(): r.get("status", "OK")
+                                for r in model.get("traceMatrix", [])
+                            }
+                            for _ba in (_bpg2.annots() or []):
+                                _bc = ((_ba.info or {}).get("content") or "").strip()
+                                if not _bc.isdigit():
+                                    continue
+                                _bn = int(_bc)
+                                if _bn not in _cur_bmap:
+                                    continue
+                                _br = _ba.rect
+                                # Instrument balloons are in drawing area (x < 1800) with height >= 12pt (vs 10pt conduit counts)
+                                if _br.x0 >= 1800 or _br.height < 12.0 or _br.height > 30.0:
+                                    continue
+                                _btg, _bds = _cur_bmap[_bn]
+                                _pad = 6.0
+                                _bnb = [
+                                    round(max(0.0, (_br.x0 - _pad - _bpg2.rect.x0) / _bpw), 5),
+                                    round(max(0.0, (_br.y0 - _pad - _bpg2.rect.y0) / _bph), 5),
+                                    round(min(1.0, (_br.x1 + _pad - _bpg2.rect.x0) / _bpw), 5),
+                                    round(min(1.0, (_br.y1 + _pad - _bpg2.rect.y0) / _bph), 5),
+                                ]
+                                _bctr = (round((_bnb[0] + _bnb[2]) / 2.0, 3), round((_bnb[1] + _bnb[3]) / 2.0, 3))
+                                if (_btg, _bctr[0], _bctr[1]) in seen_spots:
+                                    continue
+                                seen_spots.add((_btg, _bctr[0], _bctr[1]))
+                                hotspots.append({
+                                    "tag": _btg,
+                                    "kind": "inst",
+                                    "status": _trace_status_by_tag.get(_btg, "OK"),
+                                    "meaning": f"Balão ({_bn}) · {_bds or _btg}",
+                                    "normBbox": _bnb,
+                                    "bbox": f"{_br.x0:.1f},{_br.y0:.1f},{_br.x1:.1f},{_br.y1:.1f}",
+                                })
+                    finally:
+                        if _b_doc2 is not bbox_doc:
+                            _b_doc2.close()
+
                 interactive_pages.append({
                     "page": pno,
                     "pageRelPath": rel_pg,
@@ -2119,9 +2303,9 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
 <div class="bom7002-view" id="bom7002View">
   <section class="pane">
     <div class="q-toolbar">
-      <button class="q-pill active" data-qfilter="quant">Só Quantificados (&gt;0)</button>
+      <button class="q-pill active" data-qfilter="all">Todos (<span id="qAllCount">0</span>)</button>
+      <button class="q-pill" data-qfilter="quant">Só Quantificados (&gt;0)</button>
       <button class="q-pill" data-qfilter="no_mem">Sem Cadastro no 7002</button>
-      <button class="q-pill" data-qfilter="all">Todos (<span id="qAllCount">0</span>)</button>
       <input type="search" id="qSearch" placeholder="Filtrar item, código, descrição, família..." style="flex:1;min-width:200px;">
       <button class="export-btn" id="exportQuantBtn">Exportar Lista Quantificada (Excel)</button>
     </div>
@@ -2296,7 +2480,7 @@ const openBtn = (relPath, fileUri, absPath, label, cls = "btn-link", page = null
   const rp = relPath || "";
   const ap = absPath || "";
   const ext = getExt(rp || ap || fileUri);
-  const isInline = inlinePdf || (ext === ".pdf" && page !== null && page !== undefined);
+  const isInline = inlinePdf || ext === ".pdf";
   const href = resolveRelHref(rp, page, fileUri);
   return `<a class="${{cls}}" href="${{esc(href)}}" data-open-rel="${{esc(rp)}}" data-open-path="${{esc(ap)}}" data-open-ext="${{esc(ext)}}" data-open-inline="${{isInline ? "1" : ""}}" target="_blank">${{esc(label)}}</a>`;
 }};
@@ -2693,6 +2877,75 @@ function renderCrops(crops, emptyMsg) {{
   renderRightPanel({{ crops, emptyMsg }});
 }}
 
+function getSensorDossier(tag) {{
+  const sd = (MODEL.hookupAudit && MODEL.hookupAudit.sensorDossier) || null;
+  if (!sd || !tag) return null;
+  const norm = String(tag).toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return sd[norm] || null;
+}}
+
+function findAreaRelByCode(areaCode) {{
+  if (!areaCode) return "";
+  const mapDigit = {{"510": "8001", "511": "8002", "600": "8003", "610": "8004", "611": "8005", "612": "8006", "613": "8007", "614": "8008"}};
+  const zc = mapDigit[String(areaCode)];
+  if (!zc) return "";
+  const hit = (typeof p2dAreas !== "undefined" ? p2dAreas : []).find(a => String(a.doc_code || "").toUpperCase().includes("ZC " + zc));
+  return hit ? hit.rel_path : "";
+}}
+
+function renderSensorDossierHtml(tag) {{
+  const d = getSensorDossier(tag);
+  if (!d || !Array.isArray(d.typicals) || !d.typicals.length) return "";
+  const o2Badge = d.o2Clean
+    ? '<span class="badge b-FALTANDO">LIMPEZA O2 (LS 034-60X)</span>'
+    : '<span class="badge b-LINDE">SEM LIMPEZA O2</span>';
+  const metaParts = [];
+  if (d.locacao) metaParts.push(`<strong>Locação / Linha:</strong> <code>${{esc(d.locacao)}}</code>`);
+  if (d.areaLabel) {{
+    const aRel = findAreaRelByCode(d.areaCode);
+    metaParts.push(aRel
+      ? `<strong>Área:</strong> <button type="button" class="btn-link" data-open-plan2d="${{esc(aRel)}}" data-p2d-goto-area="${{esc(aRel)}}" data-p2d-page="1" data-p2d-goto-page="1" data-p2d-tag="${{esc(tag)}}" data-p2d-goto-tag="${{esc(tag)}}" data-p2d-goto-kind="inst">🗺️ ${{esc(d.areaLabel)}}</button>`
+      : `<strong>Área:</strong> <span class="pill-meta">${{esc(d.areaLabel)}}</span>`);
+  }}
+  if (d.pid) metaParts.push(`<strong>P&amp;ID:</strong> <code>${{esc(d.pid)}}</code> <span class="muted" style="font-size:11px">(PDF não fornecido)</span>`);
+  const typsHtml = d.typicals.map(tp => {{
+    const kindClr = tp.kind === "Elétrico" ? "#0369a1" : (tp.kind === "Pneumático" ? "#7c3aed" : "#b45309");
+    const bomRows = (tp.bom || []).map(b => {{
+      const jmpBtn = b.hookupItem
+        ? `<button type="button" class="btn-link" style="font-size:10.5px;padding:2px 6px;white-space:nowrap" data-p2d-jump="hookup" data-p2d-id="${{b.hookupItem}}">${{esc(b.code)}}</button>`
+        : (b.memCode ? `<button type="button" class="btn-link" style="font-size:10.5px;padding:2px 6px;white-space:nowrap" data-p2d-jump="bom7002" data-p2d-id="${{esc(b.memCode)}}">${{esc(b.memCode)}}</button>` : `<code style="font-size:10.5px;white-space:nowrap">${{esc(b.code)}}</code>`);
+      return `<tr>
+        <td style="width:1%;white-space:nowrap;overflow:visible">${{jmpBtn}}</td>
+        <td style="white-space:normal;overflow:visible;word-break:break-word">${{esc(b.desc)}}${{b.dim ? ` <span class="muted">(${{esc(b.dim)}})</span>` : ""}}</td>
+        <td class="num" style="width:1%;white-space:nowrap;overflow:visible"><strong>${{esc(b.parcial || "—")}}</strong></td>
+        <td class="num muted" style="width:1%;white-space:nowrap;overflow:visible">${{esc(b.geral || "—")}}</td>
+      </tr>`;
+    }}).join("");
+    return `<div style="margin-top:8px;padding:8px;border:1px solid #cbd5e1;border-radius:6px;background:#ffffff">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px">
+        <div>
+          <span class="pill-meta" style="background:${{kindClr}};color:#fff;border-color:${{kindClr}}">${{esc(tp.kind)}}</span>
+          <strong>${{esc(tp.shortDoc)}} · p.${{tp.page}}</strong>
+          <span class="muted" style="font-size:11px">· ${{esc(tp.title)}}</span>
+        </div>
+        <button type="button" class="btn-link" data-open-plan2d="${{esc(tp.relPath)}}" data-p2d-goto-area="${{esc(tp.relPath)}}" data-p2d-page="${{tp.page}}" data-p2d-goto-page="${{tp.page}}" data-p2d-tag="${{esc(tag)}}" data-p2d-goto-tag="${{esc(tag)}}" data-p2d-goto-kind="inst">🗺️ Abrir Típico 2D (p.${{tp.page}})</button>
+      </div>
+      ${{bomRows ? `<div style="overflow-x:auto"><table class="q-subtable" style="width:100%;table-layout:auto;font-size:11px">
+        <thead><tr><th style="width:1%;white-space:nowrap">Código</th><th>Material / Dimensão</th><th class="num" style="width:1%;white-space:nowrap">Qtd/Sens.</th><th class="num" style="width:1%;white-space:nowrap">Total</th></tr></thead>
+        <tbody>${{bomRows}}</tbody>
+      </table></div>` : '<div class="muted">Sem tabela de materiais nesta folha.</div>'}}
+    </div>`;
+  }}).join("");
+  return `<div class="card" style="background:#f8fafc;border-color:#93c5fd">
+    <h3 style="color:#1e3a8a;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <span>Dossiê de Montagem &amp; Típicos (${{d.typicals.length}})</span>
+      ${{o2Badge}}
+    </h3>
+    ${{metaParts.length ? `<div style="font-size:12px;margin-bottom:6px">${{metaParts.join(" &nbsp;·&nbsp; ")}}</div>` : ""}}
+    ${{typsHtml}}
+  </div>`;
+}}
+
 function renderCenter() {{
   renderBreadcrumb();
   const cp = document.getElementById("centerPane");
@@ -2724,6 +2977,7 @@ function renderCenter() {{
           ${{flowCard("Outros Docs", t.otherDocs)}}
         </div>
       </div>
+      ${{renderSensorDossierHtml(t.tag)}}
       <div class="card">
         <h3>Evidências Extraídas (${{evs.length}})</h3>
         ${{evs.length ? evs.map(ev => `
@@ -2981,6 +3235,31 @@ document.getElementById("centerPane").addEventListener("click", (e) => {{
   const p2dJump = e.target.closest("[data-open-plan2d]");
   if (p2dJump) {{
     openInPlan2d(p2dJump.dataset.openPlan2d, Number(p2dJump.dataset.p2dPage || 1), p2dJump.dataset.p2dTag || "");
+    return;
+  }}
+  const modeJmp = e.target.closest("[data-p2d-jump]");
+  if (modeJmp) {{
+    const tp = modeJmp.dataset.p2dJump;
+    const gid = modeJmp.dataset.p2dId;
+    if (tp === "hookup") {{
+      hkSelectedItem = Number(gid);
+      const b = document.querySelector('.mode-btn[data-mode="hookup"]');
+      if (b) b.click();
+      renderHookupTable();
+      renderHookupDetail(hkSelectedItem);
+    }} else if (tp === "bom7002") {{
+      qSelectedCode = gid;
+      qFilter = "all";
+      const qs = document.getElementById("qSearch");
+      if (qs) qs.value = "";
+      document.querySelectorAll(".q-pill[data-qfilter]").forEach(x => x.classList.toggle("active", x.dataset.qfilter === "all"));
+      const b = document.querySelector('.mode-btn[data-mode="bom7002"]');
+      if (b) b.click();
+      renderQuantTable();
+      renderQuantDetail(gid);
+      const selRow = document.querySelector('#qTableWrap tr.selected');
+      if (selRow) selRow.scrollIntoView({{ block: "center" }});
+    }}
     return;
   }}
   const chip = e.target.closest("[data-type][data-id]");
@@ -3459,7 +3738,7 @@ lb.addEventListener("click", (e) => {{ if (e.target === lb) lb.classList.remove(
 document.addEventListener("keydown", (e) => {{ if (e.key === "Escape") lb.classList.remove("open"); }});
 
 // ---- 7002 Quantified BOM View ----
-let qFilter = "quant";
+let qFilter = "all";
 let qSelectedCode = null;
 let qSort = {{ key: null, dir: 1 }};
 const qColWidths = [56, 125, 165, 125, 270, 92, 65, 65, 150, 110];
@@ -4693,7 +4972,7 @@ document.addEventListener("click", (e) => {{
   const absPath = link.dataset.openPath || "";
   const ext = (link.dataset.openExt || getExt(relPath || absPath || link.getAttribute("href"))).toLowerCase();
   if (location.protocol.startsWith("http")) {{
-    if (link.dataset.openInline === "1") return;
+    if (link.dataset.openInline === "1" || ext === ".pdf") return;
     if (!relPath && !absPath) return;
     e.preventDefault();
     fetch("/api/open", {{
@@ -4752,7 +5031,7 @@ function getFilteredHookupRows() {{
     if (hkFilter === "DIFF" && !["A_MAIS", "FORA_SPEC", "ERRO_ZH"].includes(it.status)) return false;
     if (hkFilter === "OK" && it.status !== "OK") return false;
     if (hkFilter === "O2" && !it.o2Clean) return false;
-    if (q && !matchesQuery(`${{it.item}} ${{it.lote}} ${{it.code}} ${{it.desc}} ${{it.lpItem}} ${{it.status}} ${{it.note}}`, q)) return false;
+    if (q && !matchesQuery(`${{it.item}} ${{it.lote}} ${{it.code}} ${{it.desc}} ${{it.origin || ""}} ${{it.destination || ""}} ${{it.reason || ""}} ${{it.lpItem}} ${{it.status}} ${{it.note}}`, q)) return false;
     return true;
   }});
 }}
@@ -4864,10 +5143,16 @@ function renderHookupDetail(itemNum) {{
         <strong>Δ (Solo − ZH) = ${{dStr}} ${{esc(it.unit)}}</strong> · ${{esc(it.note)}}
       </div>
     </div>
+    ${{(it.origin || it.destination || it.reason) ? `<div class="card" style="background:#f8fafc;border-color:#bfdbfe">
+      <h3 style="color:#1e3a8a">Origem, Aplicação &amp; Justificativa</h3>
+      ${{it.origin ? `<div style="font-size:12px;margin-bottom:6px;line-height:1.4"><strong>De onde veio:</strong> ${{esc(it.origin)}}</div>` : ""}}
+      ${{it.destination ? `<div style="font-size:12px;margin-bottom:6px;line-height:1.4"><strong>Para onde vai:</strong> ${{esc(it.destination)}}</div>` : ""}}
+      ${{it.reason ? `<div style="font-size:12px;line-height:1.4"><strong>Por que foi listado / Base Qtd:</strong> ${{esc(it.reason)}}</div>` : ""}}
+    </div>` : ""}}
     ${{areasHtml ? `<div class="card"><h3>Rateio por Área (LP 1003)</h3><div>${{areasHtml}}</div></div>` : ""}}
     <div class="card">
       <h3>Desenhos Típicos ZH 8001 / ZH 8002 (${{(it.zhRefs || []).length}})</h3>
-      ${{zhHtml || '<div class="muted">Item de especificação SD 1001 / complemento de montagem (sem linha direta na tabela BOM de ZH).</div>'}}
+      ${{zhHtml || '<div class="muted">Sem linha direta na tabela BOM de ZH 8001/8002 — ver quadro "Origem, Aplicação &amp; Justificativa" acima.</div>'}}
     </div>
     <div class="card">
       <h3>Cotação Terceiros — PDF Solo (${{(it.soloRefs || []).length}})</h3>
@@ -4906,9 +5191,9 @@ if (hkDetailEl) {{
 const exportHkBtn = document.getElementById("exportHkBtn");
 if (exportHkBtn) {{
   exportHkBtn.addEventListener("click", () => {{
-    const cols = ["Item", "Lote", "Item LP 1003", "Código Ref.", "Descrição", "Limpeza O2", "Un", "Qtd PDF Solo", "Qtd LP 1003", "Qtd Projeto ZH", "Delta (Solo-ZH)", "Qtd Compra", "Status", "Observação"];
+    const cols = ["Item", "Lote", "Item LP 1003", "Código Ref.", "Descrição Técnica", "De Onde Veio (Origem)", "Para Onde Vai (Aplicação)", "Por Que Foi Listado / Base Qtd", "Limpeza O2", "Un", "Qtd PDF Solo", "Qtd LP 1003", "Qtd Projeto ZH", "Delta (Solo-ZH)", "Qtd Compra", "Status", "Observação"];
     const rows = getFilteredHookupRows().map(it => [
-      it.item, it.lote, it.lpItem, it.code, it.desc, it.o2Clean ? "SIM" : "NÃO", it.unit,
+      it.item, it.lote, it.lpItem, it.code, it.desc, it.origin || "", it.destination || "", it.reason || "", it.o2Clean ? "SIM" : "NÃO", it.unit,
       it.qtdSolo, it.qtdLp1003, it.qtdZh, it.delta, it.qtdCompra, hkStatusLabel(it.status), it.note
     ]);
     const blob = buildStyledXlsx("Tubing_Mecanica", cols, rows);
@@ -5015,7 +5300,7 @@ function renderPlanHotspots() {{
   spots.forEach((h, idx) => {{
     const isCable = h.kind === "cable" || h.status === "CABLE";
     const isOrphanCable = h.kind === "orphan_cable" || h.status === "ORPHAN_CABLE";
-    const isSection = h.kind === "section" || h.status === "SECTION";
+    const isSection = h.kind === "section" || h.kind === "keyplan" || h.status === "SECTION";
     if (isSection && !p2dState.showSections && p2dState.filter !== "SECTION") return;
     if ((isCable || isOrphanCable) && !p2dState.showCables && p2dState.filter !== "CABLE" && p2dState.filter !== "orphan") return;
     if (p2dState.filter === "SECTION" && !isSection) return;
@@ -5219,6 +5504,7 @@ function renderPlanDetail() {{
           ${{flowCard("Outros Docs", t.otherDocs)}}
         </div>
       </div>
+      ${{renderSensorDossierHtml(t.tag)}}
       <div class="card">
         <h3>Documentação &amp; Evidências (${{evs.length}})</h3>
         ${{evs.length ? evs.map(ev => {{
@@ -5522,6 +5808,10 @@ function ensurePlan2dInit() {{
         const sKind = spotEl.dataset.p2dKind || "inst";
         const curPg = _curPlanPage();
         const spotObj = curPg && curPg.hotspots && curPg.hotspots[sIdx];
+        if (sKind === "keyplan" && spotObj && spotObj.targetAreaRel) {{
+          loadPlanArea(spotObj.targetAreaRel, 0, null);
+          return;
+        }}
         if (sKind === "section" && spotObj && spotObj.targetPage) {{
           const curArea = _curPlanArea();
           const tgtIdx = (curArea && curArea.interactivePages || []).findIndex(p => p.page === spotObj.targetPage);
@@ -5640,10 +5930,16 @@ function ensurePlan2dInit() {{
         selectNode("missing", gid);
       }} else if (tp === "bom7002") {{
         qSelectedCode = gid;
+        qFilter = "all";
+        const qs = document.getElementById("qSearch");
+        if (qs) qs.value = "";
+        document.querySelectorAll(".q-pill[data-qfilter]").forEach(x => x.classList.toggle("active", x.dataset.qfilter === "all"));
         const b = document.querySelector('.mode-btn[data-mode="bom7002"]');
         if (b) b.click();
         renderQuantTable();
         renderQuantDetail(gid);
+        const selRow = document.querySelector('#qTableWrap tr.selected');
+        if (selRow) selRow.scrollIntoView({{ block: "center" }});
       }} else if (tp === "hookup") {{
         hkSelectedItem = Number(gid);
         const b = document.querySelector('.mode-btn[data-mode="hookup"]');
@@ -5734,7 +6030,7 @@ def generate_report(
     scope: Optional[str] = None,
     memorial_path: Optional[str] = None,
     latest_only: bool = True,
-    max_tags: int = 500,
+    max_tags: int = 2000,
     with_crops: bool = False,
     max_crops: int = 120,
 ) -> Dict[str, Any]:

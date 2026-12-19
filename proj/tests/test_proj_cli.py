@@ -1852,5 +1852,356 @@ class TestProfilesAndReport(unittest.TestCase):
             self.assertNotIn("QV-1680", spots)
 
 
+class TestHookupAudit(unittest.TestCase):
+    """Unit & integration tests for hookup.py (ZH 8001/8002/8006, gridline snap, Swagelok filter, Tubing & Mecanica)."""
+
+    @staticmethod
+    def _make_zh_pdf(
+        path: Path,
+        bom_rows: List[tuple],
+        instruments: List[tuple],
+        notes: List[str],
+        with_gridlines: bool = True,
+    ) -> None:
+        """Create a synthetic 2-page ZH 8001/8002 PDF (1200x800) with CAD gridlines and SHX annots."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = pymupdf.open()
+        doc.new_page(width=1200, height=800)  # Cover (p.1)
+        pg = doc.new_page(width=1200, height=800)  # Typical sheet (p.2)
+
+        # Table headers
+        pg.add_freetext_annot(pymupdf.Rect(745, 60, 775, 74), "ITEM")
+        pg.add_freetext_annot(pymupdf.Rect(750, 395, 830, 409), "INSTRUMENTO")
+        pg.add_freetext_annot(pymupdf.Rect(834, 395, 910, 409), "VALVULA")
+        pg.add_freetext_annot(pymupdf.Rect(930, 395, 1020, 409), "LOCALIZACAO")
+        pg.add_freetext_annot(pymupdf.Rect(1040, 395, 1075, 409), "P&ID")
+        pg.add_freetext_annot(pymupdf.Rect(1085, 395, 1130, 409), "OBS")
+        pg.add_freetext_annot(pymupdf.Rect(745, 645, 800, 659), "NOTAS")
+
+        row_h = 22.0
+        y_top = 80.0
+        if with_gridlines:
+            for i in range(len(bom_rows) + 1):
+                yl = y_top + i * row_h
+                pg.draw_line(pymupdf.Point(739.7, yl), pymupdf.Point(1161.6, yl))
+
+        for idx, (ino, dim, desc, cod, parc, ger) in enumerate(bom_rows):
+            ya = y_top + idx * row_h + 4.0
+            # Deliberately give tall rect (+20pt) so gridline snapping is proven to clamp & avoid overlap
+            pg.add_freetext_annot(pymupdf.Rect(748, ya, 764, ya + 14), str(ino))
+            if dim:
+                pg.add_freetext_annot(pymupdf.Rect(772, ya, 820, ya + 20), dim)
+            pg.add_freetext_annot(pymupdf.Rect(828, ya, 940, ya + 20), desc)
+            if cod:
+                pg.add_freetext_annot(pymupdf.Rect(1008, ya, 1085, ya + 14), cod)
+            if parc:
+                pg.add_freetext_annot(pymupdf.Rect(1092, ya, 1122, ya + 14), parc)
+            # Extend beyond 1161.6 to prove snapping clamps x1 to tbl_x1 - 0.5
+            pg.add_freetext_annot(pymupdf.Rect(1128, ya, 1180, ya + 14), ger)
+
+        for idx, (tag, loc, pid, obs) in enumerate(instruments):
+            yi = 415.0 + idx * 18.0
+            pg.add_freetext_annot(pymupdf.Rect(755, yi, 825, yi + 12), tag)
+            if loc:
+                pg.add_freetext_annot(pymupdf.Rect(932, yi, 1025, yi + 12), loc)
+            if pid:
+                pg.add_freetext_annot(pymupdf.Rect(1042, yi, 1075, yi + 12), pid)
+            if obs:
+                pg.add_freetext_annot(pymupdf.Rect(1088, yi, 1150, yi + 12), obs)
+
+        for idx, note in enumerate(notes):
+            yn = 660.0 + idx * 16.0
+            pg.add_freetext_annot(pymupdf.Rect(748, yn, 1150, yn + 12), note)
+
+        doc.save(str(path))
+        doc.close()
+
+    @staticmethod
+    def _make_zh8006_pdf(path: Path) -> None:
+        """Create a synthetic 2-page ZH 8006 electrical typical PDF (portrait 620x840)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = pymupdf.open()
+        doc.new_page(width=620, height=840)  # Cover
+        pg = doc.new_page(width=620, height=840)
+
+        pg.add_freetext_annot(pymupdf.Rect(120, 30, 480, 50), "TIPICO ELETRICO TRANSMISSOR")
+        # Instrument table (x: 325..595)
+        pg.add_freetext_annot(pymupdf.Rect(335, 110, 390, 122), "PT-800")
+        pg.add_freetext_annot(pymupdf.Rect(405, 110, 510, 122), "VPSA#1")
+        pg.add_freetext_annot(pymupdf.Rect(540, 110, 585, 122), "FP-101")
+
+        # BOM gridlines (380..565, width > 400)
+        for yl in (460.0, 482.0, 504.0):
+            pg.draw_line(pymupdf.Point(65.0, yl), pymupdf.Point(580.0, yl))
+        pg.add_freetext_annot(pymupdf.Rect(70, 534, 95, 546), "ITEM")
+        # BOM row 1 between y=482..504
+        pg.add_freetext_annot(pymupdf.Rect(72, 487, 90, 499), "1")
+        pg.add_freetext_annot(pymupdf.Rect(110, 487, 170, 499), '3/4"')
+        pg.add_freetext_annot(pymupdf.Rect(190, 487, 390, 499), "PRENSA CABO INOX")
+        pg.add_freetext_annot(pymupdf.Rect(490, 487, 535, 499), "PC-34")
+        pg.add_freetext_annot(pymupdf.Rect(545, 487, 575, 499), "2 pç")
+
+        doc.save(str(path))
+        doc.close()
+
+    @staticmethod
+    def _make_solo_quote_pdf(path: Path, rows: List[tuple], header_text: str = "PROPOSTA SWAGELOK") -> None:
+        """Create a synthetic Swagelok quote PDF with horizontal table lines and text words."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = pymupdf.open()
+        pg = doc.new_page(width=595, height=842)
+        pg.insert_text(pymupdf.Point(50, 40), header_text, fontsize=10)
+
+        y_top = 80.0
+        row_h = 24.0
+        for i in range(len(rows) + 1):
+            yl = y_top + i * row_h
+            pg.draw_line(pymupdf.Point(46.0, yl), pymupdf.Point(545.0, yl))
+
+        for idx, (item_no, code, desc, qty_s) in enumerate(rows):
+            yt = y_top + idx * row_h + 15.0
+            pg.insert_text(pymupdf.Point(55, yt), str(item_no), fontsize=9)
+            pg.insert_text(pymupdf.Point(170, yt), code, fontsize=9)
+            pg.insert_text(pymupdf.Point(242, yt), desc, fontsize=9)
+            pg.insert_text(pymupdf.Point(455, yt), qty_s, fontsize=9)
+
+        doc.save(str(path))
+        doc.close()
+
+    def test_hookup_helpers_tag_expansion_codes_and_areas(self) -> None:
+        from proj_cli.hookup import (
+            _canonical_bom_key,
+            _expand_tag_keys,
+            _infer_area_from_locacao,
+            _norm_code,
+        )
+
+        self.assertEqual(_expand_tag_keys("PT/FT-800"), ["PT800", "FT800"])
+        self.assertEqual(_expand_tag_keys("2 QY-2800"), ["QY2800"])
+        self.assertEqual(_expand_tag_keys("-"), [])
+
+        self.assertEqual(_norm_code("SS-810-8-O2"), "SS-810-1-8")
+        self.assertEqual(_norm_code("SS-43S4-SC11"), "SS-43GS4")
+        self.assertEqual(_norm_code("THT-3R60-6.35-0.89-O2"), 'TUBING 1/4" x 0.035" (0.89mm)')
+
+        self.assertEqual(
+            _canonical_bom_key("&CR-J-ZH 8001", 2, "CONECTOR MACHO", '1/2"', "SS-810-8"),
+            "SS-810-1-8 [PNEUM]",
+        )
+        self.assertEqual(
+            _canonical_bom_key("&CR-J-ZH 8002", 3, "CONECTOR MACHO", '1/2"', "SS-810-8"),
+            "SS-810-1-8",
+        )
+        self.assertEqual(
+            _canonical_bom_key("&CR-J-ZH 8001", 2, "TUBING INOX", '1/2" x 0,049"', ""),
+            'TUBING 1/2" x 0.049" (1.24mm) [PNEUM]',
+        )
+        self.assertEqual(
+            _canonical_bom_key("&CR-J-ZH 8002", 4, "MANIFOLD 3 VIAS", '1/2"', "P/LINDE"),
+            "P/LINDE",
+        )
+        self.assertEqual(
+            _canonical_bom_key("&CR-J-ZH 8002", 12, "MANGUEIRA HIDRAULICA", '1 1/2"', ""),
+            "MANG-SAE100R3-1.5-3M",
+        )
+
+        self.assertEqual(_infer_area_from_locacao("VPSA#1", "PT-800")[0], "612")
+        self.assertEqual(_infer_area_from_locacao("VPSA#2", "QY-2800")[0], "613")
+        self.assertEqual(_infer_area_from_locacao("VPSA#3", "PT-3800")[0], "614")
+        self.assertEqual(_infer_area_from_locacao("TC-1610", "LT-1610")[0], "610")
+        self.assertEqual(_infer_area_from_locacao("SALA DE CONTROLE", "")[0], "510")
+
+    def test_zh_pdf_cad_gridline_snap_and_non_overlapping_boxes(self) -> None:
+        from proj_cli.hookup import _parse_zh_pdf
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = Path(td) / "&CR-J-ZH 8002_Rev.0.pdf"
+            self._make_zh_pdf(
+                pdf_path,
+                bom_rows=[
+                    (1, '1/2"', "CONECTOR MACHO INOX", "SS-810-8", "2 pç", "157 pç"),
+                    (2, '1/2"', "VALVULA ESFERA MONOBLOCO", "SS-45S8", "1 pç", "63 pç"),
+                ],
+                instruments=[
+                    ("PT/FT-800", "VPSA#1", "FP-101", ""),
+                ],
+                notes=["LIMPEZA P/ O2 CONFORME LS 034-60X"],
+                with_gridlines=True,
+            )
+
+            pages = _parse_zh_pdf(str(pdf_path), "&CR-J-ZH 8002_Rev.0.pdf", "&CR-J-ZH 8002")
+            self.assertEqual(len(pages), 1)
+            pg0 = pages[0]
+            self.assertTrue(pg0["o2Req"])
+            self.assertEqual(len(pg0["bom"]), 2)
+
+            b0, b1 = pg0["bom"][0], pg0["bom"][1]
+            self.assertEqual(b0["key"], "SS-810-1-8")
+            self.assertEqual(b0["qty"], 157.0)
+            self.assertEqual(b0["unit"], "pç")
+            self.assertEqual(b1["key"], "SS-45S8")
+            self.assertEqual(b1["qty"], 63.0)
+
+            # Verify exact CAD gridline snap: y0..y1 inset by 0.6pt, x0..x1 inset by 0.5pt, zero overlap
+            x0_0, y0_0, x1_0, y1_0 = [float(v) for v in b0["bbox"].split(",")]
+            x0_1, y0_1, x1_1, y1_1 = [float(v) for v in b1["bbox"].split(",")]
+            self.assertAlmostEqual(y0_0, 80.6, places=1)
+            self.assertAlmostEqual(y1_0, 101.4, places=1)
+            self.assertAlmostEqual(y0_1, 102.6, places=1)
+            self.assertAlmostEqual(y1_1, 123.4, places=1)
+            self.assertLess(y1_0, y0_1)
+            self.assertGreaterEqual(x0_0, 739.7)
+            self.assertLessEqual(x1_0, 1161.6)
+            self.assertIsNotNone(b0["normBbox"])
+            self.assertLess(b0["normBbox"][3], b1["normBbox"][1])
+
+    def test_build_hookup_audit_swagelok_filter_and_tubing_mecanica_report(self) -> None:
+        import re
+        import subprocess
+        from proj_cli.hookup import build_hookup_audit
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Project without ZH docs returns None
+            empty_dir = root / "no_zh_proj"
+            _make_pdf(empty_dir / "01 - Geral" / "doc.pdf", ["Hello"])
+            empty_db = empty_dir / ".proj-index.sqlite"
+            index_project(str(empty_dir), str(empty_db), workers=1)
+            conn_empty = connect_db(str(empty_db))
+            try:
+                self.assertIsNone(build_hookup_audit(conn_empty, str(empty_dir)))
+            finally:
+                conn_empty.close()
+
+            # 2) Full hookup project with ZH 8001, ZH 8002, ZH 8006 + decoy SOLO PDF + real Swagelok SOLO PDF
+            proj_dir = root / "hookup_proj"
+            self._make_zh_pdf(
+                proj_dir / "05. INSTRUMENTACAO" / "&CR-J-ZH 8002_Rev.0.pdf",
+                bom_rows=[
+                    (1, '1/2"', "CONECTOR MACHO", "SS-810-8", "2 pç", "157 pç"),
+                    (2, '1/4"', "CONECTOR MACHO", "SS-400-1-4", "2 pç", "18 pç"),
+                    (3, '1/2"', "VALVULA ESFERA", "SS-45S8", "1 pç", "63 pç"),
+                ],
+                instruments=[("PT/FT-800", "VPSA#1", "FP-101", "")],
+                notes=["LIMPEZA P/ O2 CONFORME LS 034-60X"],
+            )
+            self._make_zh_pdf(
+                proj_dir / "05. INSTRUMENTACAO" / "&CR-J-ZH 8001_Rev.0.pdf",
+                bom_rows=[
+                    (1, '1/2"', "CONECTOR MACHO", "SS-810-8", "1 pç", "33 pç"),
+                    (2, '1/2" x 0,049"', "TUBING INOX 316", "", "5 m", "90 m"),
+                ],
+                instruments=[("PV-1640A", "TC-1640", "FP-201", "")],
+                notes=["AR DE INSTRUMENTO"],
+            )
+            self._make_zh8006_pdf(proj_dir / "05. INSTRUMENTACAO" / "&CR-J-ZH 8006_Rev.0.pdf")
+
+            # Decoy *SOLO*.pdf (alphabetically first) — transformer quote without Swagelok codes
+            _make_pdf(
+                proj_dir / "02 - Cotacoes e Materiais" / "Cotacoes" / "001_TRANSFORMADOR_SOLO.pdf",
+                ["COTACAO TRANSFORMADOR A SECO 1500kVA MONTAGEM SOLO"],
+            )
+            # Real Swagelok quote PDF
+            self._make_solo_quote_pdf(
+                proj_dir / "02 - Cotacoes e Materiais" / "Cotacoes" / "10112026_SOLO_SWAGELOK.pdf",
+                rows=[
+                    (1, "SS-810-1-8-O2", "CONECTOR MACHO 1/2", "157"),
+                    (2, "SS-400-1-4-O2", "CONECTOR MACHO 1/4", "36"),
+                    (3, "SS-45S8-SC11", "VALVULA ESFERA 1/2", "63"),
+                ],
+                header_text="PROPOSTA COMERCIAL SWAGELOK - TUBING E CONEXOES",
+            )
+
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+            rep_dir = proj_dir / ".proj-reports" / "out"
+            conn = connect_db(str(db_path))
+            try:
+                audit = build_hookup_audit(conn, str(proj_dir))
+                self.assertIsNotNone(audit)
+                assert audit is not None
+
+                # Swagelok content filter must reject 001_TRANSFORMADOR_SOLO.pdf and select 10112026_SOLO_SWAGELOK.pdf
+                self.assertIn("10112026_SOLO_SWAGELOK.pdf", audit["summary"]["soloQuoteRelPath"])
+                self.assertNotIn("001_TRANSFORMADOR_SOLO.pdf", audit["summary"]["soloQuoteRelPath"])
+                self.assertEqual(audit["summary"]["totalItems"], 44)
+
+                by_key = {it["key"]: it for it in audit["items"]}
+                # Exact match -> OK
+                self.assertEqual(by_key["SS-810-1-8"]["qtdZh"], 157.0)
+                self.assertEqual(by_key["SS-810-1-8"]["qtdSolo"], 157.0)
+                self.assertEqual(by_key["SS-810-1-8"]["delta"], 0.0)
+                self.assertEqual(by_key["SS-810-1-8"]["status"], "OK")
+                # Solo overquoted 36 vs 18 -> A_MAIS
+                self.assertEqual(by_key["SS-400-1-4"]["qtdZh"], 18.0)
+                self.assertEqual(by_key["SS-400-1-4"]["qtdSolo"], 36.0)
+                self.assertEqual(by_key["SS-400-1-4"]["delta"], 18.0)
+                self.assertEqual(by_key["SS-400-1-4"]["status"], "A_MAIS")
+                # ZH 8001 pneumatic omitted in Solo -> FALTANDO
+                self.assertEqual(by_key["SS-810-1-8 [PNEUM]"]["qtdZh"], 33.0)
+                self.assertEqual(by_key["SS-810-1-8 [PNEUM]"]["qtdSolo"], 0.0)
+                self.assertEqual(by_key["SS-810-1-8 [PNEUM]"]["status"], "FALTANDO")
+                # Forced statuses preserved
+                self.assertEqual(by_key["P/LINDE"]["status"], "LINDE")
+                self.assertEqual(by_key["SS-810-1-4"]["status"], "ERRO_ZH")
+
+                # Sensor dossier combines Processo (ZH 8002) + Eletrico (ZH 8006) for PT-800
+                sd = audit["sensorDossier"]
+                self.assertIn("PT800", sd)
+                self.assertIn("FT800", sd)
+                self.assertTrue(sd["PT800"]["o2Clean"])
+                self.assertEqual(sd["PT800"]["areaCode"], "612")
+                kinds = {t["kind"] for t in sd["PT800"]["typicals"]}
+                self.assertIn("Processo", kinds)
+                self.assertIn("Elétrico", kinds)
+
+                # 2D docs grouped under 03 · Típicos & Cotação
+                p2d_codes = {d["doc_code"] for d in audit["p2dDocs"]}
+                self.assertIn("&CR-J-ZH 8001", p2d_codes)
+                self.assertIn("&CR-J-ZH 8002", p2d_codes)
+                self.assertIn("&CR-J-ZH 8006", p2d_codes)
+                self.assertIn("COTAÇÃO SOLO (Swagelok)", p2d_codes)
+                for d in audit["p2dDocs"]:
+                    self.assertEqual(d["p2dGroup"], "03 · Típicos & Cotação (Tubing / Hook-up)")
+
+                # Full report generation with crops renders Tubing & Mecânica tab + 2D folder
+                generate_report(
+                    conn,
+                    str(rep_dir),
+                    formats=("json", "html"),
+                    profile_name="linde",
+                    scope=None,
+                    with_crops=True,
+                    max_crops=10,
+                )
+            finally:
+                conn.close()
+
+            model = json.loads((rep_dir / "report_model.json").read_text(encoding="utf-8"))
+            self.assertIn("hookupAudit", model)
+            self.assertGreaterEqual(len(model["hookupAudit"].get("p2dAreas", [])), 4)
+
+            html_text = (rep_dir / "report.html").read_text(encoding="utf-8")
+            for needle in (
+                'data-mode="hookup"',
+                "Tubing &amp; Mecânica",
+                "exportHkBtn",
+                "Tubing_Mecanica",
+                "renderSensorDossierHtml",
+                "Origem, Aplicação &amp; Justificativa",
+                "03 · Típicos & Cotação",
+            ):
+                self.assertIn(needle, html_text)
+
+            # Verify generated JS has zero syntax errors when node is available (skip application/json data script)
+            if shutil.which("node"):
+                scripts = re.findall(r"<script>(.*?)</script>", html_text, flags=re.S)
+                self.assertTrue(scripts)
+                js_tmp = rep_dir / "_check_hookup_report.js"
+                js_tmp.write_text("\n".join(scripts), encoding="utf-8")
+                res = subprocess.run(["node", "--check", str(js_tmp)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
