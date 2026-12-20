@@ -16,6 +16,7 @@ from .area import trace_area
 from .bom import audit_bom, parse_memorial
 from .db import connect_db, index_project
 from .diff_rev import DEFAULT_INLINE_CAP_BYTES, cap_diff_payload_for_inline, diff_revisions
+from .io_audit import audit_io_manifest, cap_io_audit_payload_for_inline
 from .paths import default_db_path, emit_json, long_path, output_limit_bytes, strip_long_path
 from .report import generate_report
 from .server import serve_report
@@ -291,6 +292,33 @@ def cmd_diff_rev(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_io_audit(args: argparse.Namespace) -> int:
+    proj_dir, db_path = _resolve_db(args)
+    conn = connect_db(db_path)
+    try:
+        res = audit_io_manifest(
+            conn,
+            args.manifest,
+            scope=args.scope,
+            latest_only=not args.all_revs,
+        )
+    finally:
+        conn.close()
+
+    res["strict"] = bool(args.strict)
+    issue_count = int(res["summary"]["issueCount"])
+    exit_code = 1 if (args.strict and issue_count > 0) else 0
+
+    if args.out:
+        emit_json("io-audit", res, out_path=args.out, project_dir=proj_dir)
+        return exit_code
+
+    cap = min(output_limit_bytes(), DEFAULT_INLINE_CAP_BYTES)
+    payload = cap_io_audit_payload_for_inline("io-audit", res, max_bytes=cap, project_dir=proj_dir)
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return exit_code
+
+
 def cmd_crop(args: argparse.Namespace) -> int:
     pdf_path = os.path.abspath(args.pdf)
     doc = pymupdf.open(long_path(pdf_path))
@@ -474,6 +502,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--limit", type=int, default=0, help="Max items per added/removed/changed list (0 = auto-cap).")
     p_diff.add_argument("--out", help="Write full untruncated JSON diff to file.")
     p_diff.set_defaults(func=cmd_diff_rev)
+
+    p_io = sub.add_parser(
+        "io-audit",
+        help="Cross-check indexed PDF/Excel/DWG tags & addresses against io-manifest/v1.",
+    )
+    p_io.add_argument("--manifest", required=True, help="Path to io-manifest/v1 JSON file.")
+    p_io.add_argument("--dir", help="Project root directory (default: cwd).")
+    p_io.add_argument("--db", help="Custom SQLite DB path.")
+    p_io.add_argument("--scope", help="Filter indexed docs by relative path substring.")
+    p_io.add_argument("--all-revs", action="store_true", help="Include older/obsolete revisions.")
+    p_io.add_argument("--strict", action="store_true", help="Exit non-zero when any audit issue exists.")
+    p_io.add_argument("--out", help="Write full untruncated JSON audit report to file.")
+    p_io.set_defaults(func=cmd_io_audit)
 
     return p
 

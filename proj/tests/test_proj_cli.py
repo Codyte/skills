@@ -2478,5 +2478,182 @@ class TestDiffRev(unittest.TestCase):
             self.assertEqual(len(full_written["data"]["bom"]["added"]), 120)
 
 
+class TestIoAudit(unittest.TestCase):
+    def _write_manifest(self, path: Path, signals: List[Dict], *, wrap_envelope: bool = False) -> None:
+        manifest = {
+            "schema": "io-manifest/v1",
+            "source": {
+                "cli": "codesys",
+                "version": "1.0.0",
+                "project": "TestPlant",
+                "deterministic": True,
+            },
+            "devices": [{"id": "PLC_01", "name": "MainPLC", "type": "plc"}],
+            "signals": signals,
+        }
+        payload = {"ok": True, "verb": "io-manifest", "data": manifest} if wrap_envelope else manifest
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def test_clean_audit_passes_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_xlsx(
+                root / "01_IO_List.xlsx",
+                {
+                    "IO": [
+                        ["TAG", "ADDRESS", "DIRECTION", "DATATYPE"],
+                        ["LIT_101_PV", "%IW64", "AI", "INT"],
+                        ["PUMP_01_CMD", "%QX0.0", "DO", "BOOL"],
+                    ]
+                },
+            )
+            _make_pdf(root / "02_PID.pdf", ["Loop drawing: LIT_101_PV %IW64 AI"])
+            index_project(str(root), str(root / ".proj-index.sqlite"), workers=1)
+
+            manifest = root / "manifest.json"
+            self._write_manifest(
+                manifest,
+                [
+                    {"tag": "LIT_101_PV", "address": "%IW64", "direction": "AI", "dataType": "INT"},
+                    {"tag": "PUMP_01_CMD", "address": "%QX0.0", "direction": "DO", "dataType": "BOOL"},
+                ],
+                wrap_envelope=True,
+            )
+
+            rc, out = _run_cli(["io-audit", "--manifest", str(manifest), "--dir", str(root), "--strict"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out["ok"])
+            self.assertTrue(out["data"]["passed"])
+            self.assertEqual(out["data"]["summary"]["issueCount"], 0)
+            self.assertEqual(out["data"]["summary"]["matched"], 2)
+            self.assertEqual(out["data"]["issues"], [])
+
+    def test_seeded_defects_sorted_and_strict_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_xlsx(
+                root / "01_IO_List.xlsx",
+                {
+                    "IO": [
+                        ["TAG", "ADDRESS", "DIRECTION"],
+                        ["LIT_101_PV", "%IW64", "AI"],
+                        ["PIT_201_PV", "%IW99", "AI"],  # ADDRESS_MISMATCH vs %IW66
+                        ["VALVE_01_CMD", "%QX0.1", "DI"],  # DIRECTION_MISMATCH vs DO
+                        ["DOC_ONLY_TAG", "%IX1.0", "DI"],  # MISSING_IN_PLC
+                    ]
+                },
+            )
+            # Also include a PDF with Portuguese "do" / "ai" prose to verify no false dir matches
+            _make_pdf(root / "02_Notes.pdf", ["Nota do projeto ai com LIT_101_PV"])
+            # Scoped-out doc that should be ignored when --scope 01_IO_List is passed
+            _make_xlsx(
+                root / "99_Other.xlsx",
+                {
+                    "IO": [
+                        ["TAG", "ADDRESS", "DIRECTION"],
+                        ["OTHER_EXTRA", "%IX5.0", "DI"],
+                    ]
+                },
+            )
+            index_project(str(root), str(root / ".proj-index.sqlite"), workers=1)
+
+            manifest = root / "manifest.json"
+            self._write_manifest(
+                manifest,
+                [
+                    {"tag": "LIT_101_PV", "address": "%IW64", "direction": "AI", "dataType": "INT"},
+                    {"tag": "PIT_201_PV", "address": "%IW66", "direction": "AI", "dataType": "INT"},
+                    {"tag": "VALVE_01_CMD", "address": "%QX0.1", "direction": "DO", "dataType": "BOOL"},
+                    {"tag": "PLC_ONLY_TAG", "address": "%IX0.7", "direction": "DI", "dataType": "BOOL"},
+                ],
+            )
+
+            # Non-strict exits 0 with all 4 canonical defects sorted by (code, tag)
+            rc, out = _run_cli(
+                ["io-audit", "--manifest", str(manifest), "--dir", str(root), "--scope", "01_IO_List"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(out["ok"])
+            self.assertFalse(out["data"]["passed"])
+            issues = out["data"]["issues"]
+            expected_order = [
+                ("ADDRESS_MISMATCH", "PIT_201_PV"),
+                ("DIRECTION_MISMATCH", "VALVE_01_CMD"),
+                ("MISSING_IN_DOCS", "PLC_ONLY_TAG"),
+                ("MISSING_IN_PLC", "DOC_ONLY_TAG"),
+            ]
+            self.assertEqual([(it["code"], it["tag"]) for it in issues], expected_order)
+            self.assertEqual(
+                out["data"]["summary"]["byCode"],
+                {
+                    "ADDRESS_MISMATCH": 1,
+                    "DIRECTION_MISMATCH": 1,
+                    "MISSING_IN_DOCS": 1,
+                    "MISSING_IN_PLC": 1,
+                },
+            )
+
+            # Strict exits non-zero (1) when defects exist
+            rc_strict, out_strict = _run_cli(
+                ["io-audit", "--manifest", str(manifest), "--dir", str(root), "--scope", "01_IO_List", "--strict"]
+            )
+            self.assertEqual(rc_strict, 1)
+            self.assertTrue(out_strict["data"]["strict"])
+            self.assertEqual(out_strict["data"]["summary"]["issueCount"], 4)
+
+    def test_inline_cap_spill_and_out_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_xlsx(root / "empty.xlsx", {"IO": [["TAG", "ADDRESS", "DIRECTION"]]})
+            index_project(str(root), str(root / ".proj-index.sqlite"), workers=1)
+
+            manifest = root / "big_manifest.json"
+            self._write_manifest(
+                manifest,
+                [
+                    {"tag": f"SIG_{i:04d}_PV", "address": f"%IW{i * 2}", "direction": "AI", "dataType": "INT"}
+                    for i in range(180)
+                ],
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["io-audit", "--manifest", str(manifest), "--dir", str(root), "--strict"])
+            self.assertEqual(rc, 1)
+            raw_stdout = buf.getvalue()
+            self.assertLessEqual(len(raw_stdout.encode("utf-8")), 9500)
+
+            parsed = json.loads(raw_stdout)
+            self.assertTrue(parsed["ok"])
+            self.assertTrue(parsed["data"]["truncated"])
+            self.assertEqual(parsed["data"]["summary"]["issueCount"], 180)
+            spill_path = Path(parsed["data"]["spillPath"])
+            self.assertTrue(spill_path.is_file())
+            spilled = json.loads(spill_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(spilled["data"]["issues"]), 180)
+
+            out_file = root / "audit_full.json"
+            rc_out, out_summary = _run_cli(
+                ["io-audit", "--manifest", str(manifest), "--dir", str(root), "--out", str(out_file)]
+            )
+            self.assertEqual(rc_out, 0)
+            self.assertEqual(Path(out_summary["writtenTo"]).resolve(), out_file.resolve())
+            full_written = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(full_written["data"]["issues"]), 180)
+
+    def test_invalid_manifest_schema_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_xlsx(root / "empty.xlsx", {"IO": [["TAG", "ADDRESS"]]})
+            index_project(str(root), str(root / ".proj-index.sqlite"), workers=1)
+            bad = root / "bad.json"
+            bad.write_text(json.dumps({"schema": "wrong/v0", "signals": []}), encoding="utf-8")
+
+            rc, out = _run_cli(["io-audit", "--manifest", str(bad), "--dir", str(root)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(out["ok"])
+            self.assertIn("io-manifest/v1", out["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
