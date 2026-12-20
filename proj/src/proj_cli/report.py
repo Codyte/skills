@@ -1698,7 +1698,7 @@ def _render_evidence_crops(
         if interactive_pages:
             area["interactivePages"] = interactive_pages
 
-    # Render interactive 2D pages for Hook-up Typicals (ZH 8001/8002) & Quote PDF (Solo)
+    # Render interactive 2D pages for Hook-up Typicals (ZH 8001/8002) & Quote PDF
     hookup_audit = model.get("hookupAudit")
     if isinstance(hookup_audit, dict) and hookup_audit.get("p2dDocs"):
         hk_p2d_areas: List[Dict[str, Any]] = []
@@ -2149,10 +2149,10 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .hookup-view.active {{ display: grid; }}
   .b-FALTANDO {{ background: #dc2626; }}
   .b-A_MAIS, .b-FORA_SPEC, .b-ERRO_ZH {{ background: #ea580c; }}
-  .b-LINDE {{ background: #64748b; }}
+  .b-OWNER {{ background: #64748b; }}
   .dot-FALTANDO {{ background: #dc2626; }}
   .dot-A_MAIS, .dot-FORA_SPEC, .dot-ERRO_ZH {{ background: #ea580c; }}
-  .dot-LINDE {{ background: #64748b; }}
+  .dot-OWNER {{ background: #64748b; }}
   .graph-view {{ flex: 1; display: none; grid-template-columns: 1fr 6px 380px; min-height: 0; }}
   .graph-view.active {{ display: grid; }}
   .plan2d-view {{ flex: 1; display: none; grid-template-columns: 280px 6px 1fr 6px 360px; min-height: 0; }}
@@ -2174,7 +2174,7 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   .p2d-spot.st-SINGLE_DOC {{ border-color: #64748b; background: rgba(100, 116, 139, 0.12); }}
   .p2d-spot.st-FALTANDO {{ border-color: #dc2626; background: rgba(220, 38, 38, 0.18); border-width: 1.5px; }}
   .p2d-spot.st-A_MAIS, .p2d-spot.st-FORA_SPEC, .p2d-spot.st-ERRO_ZH {{ border-color: #ea580c; background: rgba(234, 88, 12, 0.18); border-width: 1.5px; }}
-  .p2d-spot.st-LINDE {{ border-color: #64748b; background: rgba(100, 116, 139, 0.16); border-style: dashed; }}
+  .p2d-spot.st-OWNER {{ border-color: #64748b; background: rgba(100, 116, 139, 0.16); border-style: dashed; }}
   .p2d-spot.st-CABLE, .p2d-spot.spot-CABLE {{ min-width: 0; min-height: 0; border-color: #7c3aed; background: rgba(124, 58, 237, 0.12); }}
   .b-CABLE, .dot-CABLE {{ background: #7c3aed; }}
   .p2d-spot.st-SECTION, .p2d-spot.spot-SECTION {{ min-width: 14px; min-height: 14px; border: 1.5px solid #0891b2; background: rgba(8, 145, 178, 0.16); border-radius: 999px; }}
@@ -2321,19 +2321,19 @@ def render_html(model: Dict[str, Any], out_dir: str) -> str:
   <section class="pane">
     <div class="q-toolbar" id="hkToolbar">
       <button class="q-pill active" data-hkfilter="all">Todos (<span id="hkAllCount">0</span>)</button>
-      <button class="q-pill" data-hkfilter="FALTANDO">Faltando na Solo (<span id="hkMissCount">0</span>)</button>
+      <button class="q-pill" data-hkfilter="FALTANDO">Faltando na Cotação (<span id="hkMissCount">0</span>)</button>
       <button class="q-pill" data-hkfilter="DIFF">A Mais / Fora Spec (<span id="hkDiffCount">0</span>)</button>
       <button class="q-pill" data-hkfilter="OK">OK (<span id="hkOkCount">0</span>)</button>
       <button class="q-pill" data-hkfilter="O2">Só Limpeza O2</button>
-      <input type="search" id="hkSearch" placeholder="Filtrar item, código Swagelok, lote, descrição..." style="flex:1;min-width:180px;">
+      <input type="search" id="hkSearch" placeholder="Filtrar item, código tubing, lote, descrição..." style="flex:1;min-width:180px;">
       <button class="export-btn" id="exportHkBtn">Exportar Tubing &amp; Mecânica (Excel)</button>
     </div>
     <div class="pane-body" style="padding:0;" id="hkTableWrap"></div>
   </section>
   <div class="pane-splitter" id="hookupSplitter" title="Arraste para redimensionar"></div>
   <aside class="pane">
-    <div class="pane-head"><strong id="hkDetailTitle">Inspetor Tubing &amp; Mecânica (ZH vs Solo vs LP 1003)</strong></div>
-    <div class="pane-body" id="hkDetailPane"><div class="empty">Clique em qualquer item para ver a comparação Solo vs LP 1003 vs ZH 8001/8002 e saltar direto para o desenho 2D.</div></div>
+    <div class="pane-head"><strong id="hkDetailTitle">Inspetor Tubing &amp; Mecânica (ZH vs Cotação vs Base)</strong></div>
+    <div class="pane-body" id="hkDetailPane"><div class="empty">Clique em qualquer item para ver a comparação Cotação vs Base vs ZH 8001/8002 e saltar direto para o desenho 2D.</div></div>
   </aside>
 </div>
 <div class="graph-view" id="graphView">
@@ -2897,8 +2897,8 @@ function renderSensorDossierHtml(tag) {{
   const d = getSensorDossier(tag);
   if (!d || !Array.isArray(d.typicals) || !d.typicals.length) return "";
   const o2Badge = d.o2Clean
-    ? '<span class="badge b-FALTANDO">LIMPEZA O2 (LS 034-60X)</span>'
-    : '<span class="badge b-LINDE">SEM LIMPEZA O2</span>';
+    ? '<span class="badge b-FALTANDO">LIMPEZA O2 (ASTM G93)</span>'
+    : '<span class="badge b-OWNER">SEM LIMPEZA O2</span>';
   const metaParts = [];
   if (d.locacao) metaParts.push(`<strong>Locação / Linha:</strong> <code>${{esc(d.locacao)}}</code>`);
   if (d.areaLabel) {{
@@ -5005,7 +5005,7 @@ document.addEventListener("click", (e) => {{
   }}
 }});
 
-// ---- Tubing & Mecânica (Hook-up Audit: ZH 8001/8002 vs Solo PDF vs LP 1003) ----
+// ---- Tubing & Mecânica (Hook-up Audit: ZH 8001/8002 vs Cotação PDF vs Base) ----
 const hookupAudit = MODEL.hookupAudit || null;
 const hookupItems = (hookupAudit && Array.isArray(hookupAudit.items)) ? hookupAudit.items : [];
 const hookupByItem = new Map(hookupItems.map(x => [x.item, x]));
@@ -5039,11 +5039,11 @@ function getFilteredHookupRows() {{
 function hkStatusLabel(st) {{
   const map = {{
     OK: "OK",
-    FALTANDO: "FALTANDO SOLO",
-    A_MAIS: "A MAIS SOLO",
+    FALTANDO: "FALTANDO COTAÇÃO",
+    A_MAIS: "A MAIS COTAÇÃO",
     FORA_SPEC: "FORA SPEC",
     ERRO_ZH: "ERRO ZH",
-    LINDE: "FORN. LINDE",
+    OWNER: "FORN. CLIENTE",
   }};
   return map[st] || st;
 }}
@@ -5068,7 +5068,7 @@ function renderHookupTable() {{
       <td title="${{esc(it.desc)}}">${{esc(it.desc)}}</td>
       <td>${{esc(it.unit)}}</td>
       <td class="num">${{fmtN(it.qtdSolo)}}</td>
-      <td class="num muted">${{fmtN(it.qtdLp1003)}}</td>
+      <td class="num muted">${{fmtN(it.qtdBase)}}</td>
       <td class="num">${{fmtN(it.qtdZh)}}</td>
       <td class="num" style="${{dCls}}">${{dStr}}</td>
       <td class="num"><strong>${{fmtN(it.qtdCompra)}}</strong></td>
@@ -5082,8 +5082,8 @@ function renderHookupTable() {{
       <th style="width:165px">Código Ref.</th>
       <th>Descrição Técnica</th>
       <th style="width:40px">Un</th>
-      <th style="width:74px" class="num">Solo PDF</th>
-      <th style="width:68px" class="num">LP 1003</th>
+      <th style="width:74px" class="num">Cotação PDF</th>
+      <th style="width:68px" class="num">Base</th>
       <th style="width:72px" class="num">Projeto ZH</th>
       <th style="width:72px" class="num">Δ (S−ZH)</th>
       <th style="width:76px" class="num">Compra</th>
@@ -5107,8 +5107,8 @@ function renderHookupDetail(itemNum) {{
   const fmtN = (v) => Number(v || 0).toLocaleString("pt-BR", {{ maximumFractionDigits: 2 }});
   const dStr = it.delta === 0 ? "0" : (it.delta > 0 ? `+${{fmtN(it.delta)}}` : fmtN(it.delta));
   const o2Badge = it.o2Clean
-    ? '<span class="badge b-FALTANDO">LIMPEZA O2 (ASTM G93 / LS 034-60X)</span>'
-    : '<span class="badge b-LINDE">SEM LIMPEZA O2</span>';
+    ? '<span class="badge b-FALTANDO">LIMPEZA O2 (ASTM G93)</span>'
+    : '<span class="badge b-OWNER">SEM LIMPEZA O2</span>';
   const areasHtml = Object.entries(it.areas || {{}}).map(([k, v]) =>
     `<span class="chip"><strong>${{esc(k)}}</strong>: ${{fmtN(v)}} ${{esc(it.unit)}}</span>`
   ).join("");
@@ -5123,7 +5123,7 @@ function renderHookupDetail(itemNum) {{
   const soloHtml = (it.soloRefs || []).map(s => `
     <div class="ev-item">
       <div class="ev-head">
-        <div><strong>PDF Solo · Item #${{s.itemNo}}</strong> <span class="muted">(p.${{s.page}})</span></div>
+        <div><strong>PDF Cotação · Item #${{s.itemNo}}</strong> <span class="muted">(p.${{s.page}})</span></div>
         <button type="button" class="btn-link" data-hk-goto2d="${{esc(s.relPath)}}" data-hk-page="${{s.page}}" data-hk-tag="${{esc(it.spotTag)}}">🗺️ Ver Cotação 2D (p.${{s.page}})</button>
       </div>
       <div class="ev-snip"><code>${{esc(s.codeRaw)}}</code> · Qtd cotada: <strong>${{fmtN(s.qty)}} ${{esc(it.unit)}}</strong></div>
@@ -5131,16 +5131,16 @@ function renderHookupDetail(itemNum) {{
   pane.innerHTML = `
     <div class="card">
       <h2><span>#${{it.item}} · ${{esc(it.code)}}</span><span class="badge b-${{esc(it.status)}}">${{esc(hkStatusLabel(it.status))}}</span></h2>
-      <div style="margin:6px 0">${{o2Badge}} <span class="pill-meta">${{esc(it.lote)}}</span> <span class="pill-meta">LP 1003: ${{esc(it.lpItem)}}</span></div>
+      <div style="margin:6px 0">${{o2Badge}} <span class="pill-meta">${{esc(it.lote)}}</span> <span class="pill-meta">Base: ${{esc(it.lpItem)}}</span></div>
       <div style="font-size:12.5px;margin-top:6px">${{esc(it.desc)}}</div>
       <div class="flow" style="margin-top:10px;grid-template-columns:repeat(4,1fr)">
-        <div class="flow-box"><div class="fl-lbl">PDF Solo</div><div style="font-size:15px;font-weight:700">${{fmtN(it.qtdSolo)}} ${{esc(it.unit)}}</div></div>
-        <div class="flow-box"><div class="fl-lbl">LP 1003</div><div style="font-size:15px;font-weight:700;color:#64748b">${{fmtN(it.qtdLp1003)}} ${{esc(it.unit)}}</div></div>
+        <div class="flow-box"><div class="fl-lbl">PDF Cotação</div><div style="font-size:15px;font-weight:700">${{fmtN(it.qtdSolo)}} ${{esc(it.unit)}}</div></div>
+        <div class="flow-box"><div class="fl-lbl">Base</div><div style="font-size:15px;font-weight:700;color:#64748b">${{fmtN(it.qtdBase)}} ${{esc(it.unit)}}</div></div>
         <div class="flow-box"><div class="fl-lbl">Projeto ZH</div><div style="font-size:15px;font-weight:700">${{fmtN(it.qtdZh)}} ${{esc(it.unit)}}</div></div>
         <div class="flow-box"><div class="fl-lbl">Compra Rec.</div><div style="font-size:15px;font-weight:700;color:#1d4ed8">${{fmtN(it.qtdCompra)}} ${{esc(it.unit)}}</div></div>
       </div>
       <div style="margin-top:8px;padding:8px;border-radius:6px;background:#fefce8;border:1px solid #fde047;color:#713f12;font-size:12px">
-        <strong>Δ (Solo − ZH) = ${{dStr}} ${{esc(it.unit)}}</strong> · ${{esc(it.note)}}
+        <strong>Δ (Cotação − ZH) = ${{dStr}} ${{esc(it.unit)}}</strong> · ${{esc(it.note)}}
       </div>
     </div>
     ${{(it.origin || it.destination || it.reason) ? `<div class="card" style="background:#f8fafc;border-color:#bfdbfe">
@@ -5149,14 +5149,14 @@ function renderHookupDetail(itemNum) {{
       ${{it.destination ? `<div style="font-size:12px;margin-bottom:6px;line-height:1.4"><strong>Para onde vai:</strong> ${{esc(it.destination)}}</div>` : ""}}
       ${{it.reason ? `<div style="font-size:12px;line-height:1.4"><strong>Por que foi listado / Base Qtd:</strong> ${{esc(it.reason)}}</div>` : ""}}
     </div>` : ""}}
-    ${{areasHtml ? `<div class="card"><h3>Rateio por Área (LP 1003)</h3><div>${{areasHtml}}</div></div>` : ""}}
+    ${{areasHtml ? `<div class="card"><h3>Rateio por Área</h3><div>${{areasHtml}}</div></div>` : ""}}
     <div class="card">
       <h3>Desenhos Típicos ZH 8001 / ZH 8002 (${{(it.zhRefs || []).length}})</h3>
       ${{zhHtml || '<div class="muted">Sem linha direta na tabela BOM de ZH 8001/8002 — ver quadro "Origem, Aplicação &amp; Justificativa" acima.</div>'}}
     </div>
     <div class="card">
-      <h3>Cotação Terceiros — PDF Solo (${{(it.soloRefs || []).length}})</h3>
-      ${{soloHtml || '<div class="muted" style="color:#dc2626">Ausente na cotação Solo Engenharia (0 cotado).</div>'}}
+      <h3>Cotação Terceiros — PDF Cotação (${{(it.soloRefs || []).length}})</h3>
+      ${{soloHtml || '<div class="muted" style="color:#dc2626">Ausente na cotação Fornecedor (0 cotado).</div>'}}
     </div>`;
 }}
 
@@ -5191,10 +5191,10 @@ if (hkDetailEl) {{
 const exportHkBtn = document.getElementById("exportHkBtn");
 if (exportHkBtn) {{
   exportHkBtn.addEventListener("click", () => {{
-    const cols = ["Item", "Lote", "Item LP 1003", "Código Ref.", "Descrição Técnica", "De Onde Veio (Origem)", "Para Onde Vai (Aplicação)", "Por Que Foi Listado / Base Qtd", "Limpeza O2", "Un", "Qtd PDF Solo", "Qtd LP 1003", "Qtd Projeto ZH", "Delta (Solo-ZH)", "Qtd Compra", "Status", "Observação"];
+    const cols = ["Item", "Lote", "Item Base", "Código Ref.", "Descrição Técnica", "De Onde Veio (Origem)", "Para Onde Vai (Aplicação)", "Por Que Foi Listado / Base Qtd", "Limpeza O2", "Un", "Qtd PDF Cotação", "Qtd Base", "Qtd Projeto ZH", "Delta (Cotação-ZH)", "Qtd Compra", "Status", "Observação"];
     const rows = getFilteredHookupRows().map(it => [
       it.item, it.lote, it.lpItem, it.code, it.desc, it.origin || "", it.destination || "", it.reason || "", it.o2Clean ? "SIM" : "NÃO", it.unit,
-      it.qtdSolo, it.qtdLp1003, it.qtdZh, it.delta, it.qtdCompra, hkStatusLabel(it.status), it.note
+      it.qtdSolo, it.qtdBase, it.qtdZh, it.delta, it.qtdCompra, hkStatusLabel(it.status), it.note
     ]);
     const blob = buildStyledXlsx("Tubing_Mecanica", cols, rows);
     downloadBlob(blob, `tubing_mecanica_auditoria_${{(meta.scope || "all").replace(/[^A-Za-z0-9_-]+/g, "_")}}.xlsx`);
@@ -5356,19 +5356,19 @@ function renderPlanDetail() {{
         `<button type="button" class="chip" data-p2d-goto-area="${{esc(r.relPath)}}" data-p2d-goto-page="${{r.page}}" data-p2d-goto-tag="${{esc(it.spotTag)}}" data-p2d-goto-kind="hookup">📐 <strong>${{esc(r.shortDoc)}} p.${{r.page}}</strong> <span class="muted">${{esc(r.geral)}}</span></button>`
       ).join("");
       const soloChips = (it.soloRefs || []).map(s =>
-        `<button type="button" class="chip" data-p2d-goto-area="${{esc(s.relPath)}}" data-p2d-goto-page="${{s.page}}" data-p2d-goto-tag="${{esc(it.spotTag)}}" data-p2d-goto-kind="hookup">🧾 <strong>Solo #${{s.itemNo}} p.${{s.page}}</strong> <span class="muted">${{fmtN(s.qty)}} ${{esc(it.unit)}}</span></button>`
+        `<button type="button" class="chip" data-p2d-goto-area="${{esc(s.relPath)}}" data-p2d-goto-page="${{s.page}}" data-p2d-goto-tag="${{esc(it.spotTag)}}" data-p2d-goto-kind="hookup">🧾 <strong>Cotação #${{s.itemNo}} p.${{s.page}}</strong> <span class="muted">${{fmtN(s.qty)}} ${{esc(it.unit)}}</span></button>`
       ).join("");
       pane.innerHTML = `
         <div class="card">
           <h2><span>#${{it.item}} · ${{esc(it.code)}}</span><span class="badge b-${{esc(it.status)}}">${{esc(hkStatusLabel(it.status))}}</span></h2>
           <div style="font-size:12px;margin-top:4px">${{esc(it.desc)}}</div>
           <div class="flow" style="margin-top:9px;grid-template-columns:repeat(4,1fr)">
-            <div class="flow-box"><div class="fl-lbl">Solo PDF</div><strong>${{fmtN(it.qtdSolo)}}</strong></div>
-            <div class="flow-box"><div class="fl-lbl">LP 1003</div><strong>${{fmtN(it.qtdLp1003)}}</strong></div>
+            <div class="flow-box"><div class="fl-lbl">Cotação PDF</div><strong>${{fmtN(it.qtdSolo)}}</strong></div>
+            <div class="flow-box"><div class="fl-lbl">Base</div><strong>${{fmtN(it.qtdBase)}}</strong></div>
             <div class="flow-box"><div class="fl-lbl">Projeto ZH</div><strong>${{fmtN(it.qtdZh)}}</strong></div>
             <div class="flow-box"><div class="fl-lbl">Compra</div><strong style="color:#1d4ed8">${{fmtN(it.qtdCompra)}}</strong></div>
           </div>
-          <div style="margin-top:8px;padding:7px;border-radius:6px;background:#fefce8;border:1px solid #fde047;color:#713f12;font-size:11.5px"><strong>Δ (Solo − ZH) = ${{dStr}} ${{esc(it.unit)}}</strong> · ${{esc(it.note)}}</div>
+          <div style="margin-top:8px;padding:7px;border-radius:6px;background:#fefce8;border:1px solid #fde047;color:#713f12;font-size:11.5px"><strong>Δ (Cotação − ZH) = ${{dStr}} ${{esc(it.unit)}}</strong> · ${{esc(it.note)}}</div>
           <div style="margin-top:9px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             ${{pdfHref ? `<a class="btn-link" href="${{esc(pdfHref)}}" target="_blank" data-open-inline="1">Abrir PDF (p.${{esc(pg.page)}})</a>` : ""}}
             <button type="button" class="crumb-back" data-p2d-jump="hookup" data-p2d-id="${{it.item}}">🔧 Ver na Tabela Tubing</button>
@@ -5376,7 +5376,7 @@ function renderPlanDetail() {{
           </div>
         </div>
         ${{zhChips ? `<div class="card"><h3>Típicos ZH (${{(it.zhRefs || []).length}})</h3><div>${{zhChips}}</div></div>` : ""}}
-        ${{soloChips ? `<div class="card"><h3>Cotação Solo (${{(it.soloRefs || []).length}})</h3><div>${{soloChips}}</div></div>` : '<div class="card"><h3>Cotação Solo</h3><div class="muted" style="color:#dc2626">Item ausente na cotação Solo Engenharia.</div></div>'}}`;
+        ${{soloChips ? `<div class="card"><h3>Cotação Fornecedor (${{(it.soloRefs || []).length}})</h3><div>${{soloChips}}</div></div>` : '<div class="card"><h3>Cotação Fornecedor</h3><div class="muted" style="color:#dc2626">Item ausente na cotação Fornecedor.</div></div>'}}`;
       return;
     }}
     const isSectionSel = (p2dState.selectedKind === "section" || (spot && spot.kind === "section"));

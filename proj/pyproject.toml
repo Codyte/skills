@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proj-cli"
+version = "0.1.0"
+description = "Offline-first engineering project indexer and cross-document auditor with strict JSON output."
+readme = "SKILL.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pymupdf>=1.24.0",
+]
+
+[project.optional-dependencies]
+ocr = [
+    "pytesseract>=0.3.10",
+    "pillow>=10.0.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+proj = "proj_cli.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+proj_cli = ["profiles/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

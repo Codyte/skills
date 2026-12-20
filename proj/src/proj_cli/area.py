@@ -1,4 +1,4 @@
-"""Area and drawing traceability across documents, tags, and referenced &CR- documents."""
+"""Area and drawing traceability across documents, tags, and referenced engineering doc codes."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def trace_area(
     latest_only: bool = True,
     limit: int = 80,
 ) -> Dict[str, Any]:
-    """Trace an area or drawing: matched files, contained tags + cross-doc links, and cited &CR- doc_refs."""
+    """Trace an area or drawing: matched files, contained tags + cross-doc links, and cited doc_refs."""
     needle = target.strip()
     pat = f"%{needle.upper()}%"
     latest_filter = "AND is_latest = 1" if latest_only else ""
@@ -166,7 +166,7 @@ def trace_area(
             }
         )
 
-    # 3. Check cited doc_ref (&CR-...) entities against files.doc_code
+    # 3. Check cited doc_ref entities against files.doc_code
     doc_code_index: Dict[str, List[sqlite3.Row]] = {}
     for r in conn.execute(
         "SELECT rel_path, doc_code, rev, ext, is_latest FROM files WHERE doc_code IS NOT NULL ORDER BY is_latest DESC, rel_path"

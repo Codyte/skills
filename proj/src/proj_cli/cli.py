@@ -18,7 +18,9 @@ from .db import connect_db, index_project
 from .diff_rev import DEFAULT_INLINE_CAP_BYTES, cap_diff_payload_for_inline, diff_revisions
 from .io_audit import audit_io_manifest, cap_io_audit_payload_for_inline
 from .paths import default_db_path, emit_json, long_path, output_limit_bytes, strip_long_path
+from .profiles import load_profile
 from .report import generate_report
+from .schema import build_help_catalog, get_verb_schema
 from .server import serve_report
 
 
@@ -39,6 +41,8 @@ def cmd_index(args: argparse.Namespace) -> int:
         with_dwg=args.with_dwg,
         workers=args.workers,
         force=args.force,
+        profile_name=args.profile,
+        ocr_fallback=not args.no_ocr,
     )
     return emit_json("index", stats, out_path=args.out, project_dir=proj_dir)
 
@@ -64,7 +68,7 @@ def cmd_docs(args: argparse.Namespace) -> int:
                 params.append("." + t)
 
         rows = conn.execute(
-            f"SELECT rel_path, ext, size, sha256, doc_code, rev, emissao, is_old, is_latest, pages, annots, status "
+            f"SELECT rel_path, ext, size, sha256, doc_code, rev, emissao, is_old, is_latest, pages, annots, ocr_status, status "
             f"FROM files WHERE {' AND '.join(where)} ORDER BY doc_code NULLS LAST, rel_path LIMIT ?",
             params + [args.limit],
         ).fetchall()
@@ -76,6 +80,9 @@ def cmd_docs(args: argparse.Namespace) -> int:
             "shown": len(rows),
             "files": [dict(r) for r in rows],
         }
+        if args.profile and args.profile != "auto":
+            prof = load_profile(args.profile, conn)
+            data["profile"] = prof.get("name", args.profile)
         if args.dups:
             dups = conn.execute(
                 "SELECT sha256, COUNT(*) as cnt, GROUP_CONCAT(rel_path, ' || ') as paths "
@@ -231,6 +238,9 @@ def cmd_bom_audit(args: argparse.Namespace) -> int:
     conn = connect_db(db_path)
     try:
         res = audit_bom(conn, args.memorial, scope=args.scope, latest_only=not args.all_revs)
+        if args.profile:
+            prof = load_profile(args.profile, conn)
+            res["profile"] = prof.get("name", args.profile)
         return emit_json("bom audit", res, out_path=args.out, project_dir=proj_dir)
     finally:
         conn.close()
@@ -384,15 +394,38 @@ def cmd_crop(args: argparse.Namespace) -> int:
         doc.close()
 
 
+def cmd_help(args: argparse.Namespace) -> int:
+    verb_parts = [p for p in (args.verb or []) if p]
+    if args.schema:
+        if not verb_parts:
+            return emit_json("help", {}, ok=False, error="Specify a verb: proj help <verb> --schema")
+        target = " ".join(verb_parts)
+        try:
+            schema = get_verb_schema(target)
+        except KeyError as exc:
+            return emit_json("help", {}, ok=False, error=str(exc))
+        return emit_json("help", schema)
+    if args.json or not verb_parts:
+        return emit_json("help", build_help_catalog())
+    target = " ".join(verb_parts)
+    try:
+        schema = get_verb_schema(target)
+    except KeyError as exc:
+        return emit_json("help", {}, ok=False, error=str(exc))
+    return emit_json("help", schema)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="proj", description="Engineering project indexer & cross-document auditor (JSON).")
     p.add_argument("--version", action="version", version=f"proj-cli {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_idx = sub.add_parser("index", help="Index or incrementally update a project folder.")
+    p_idx = sub.add_parser("index", help="Index or incrementally update a project folder (incl. .zip transmittals).")
     p_idx.add_argument("dir", help="Project root directory.")
     p_idx.add_argument("--db", help="Custom SQLite DB path.")
+    p_idx.add_argument("--profile", default="auto", help="Project profile: auto, generic, isa-5.1, iec-61355, or JSON path.")
     p_idx.add_argument("--with-dwg", action="store_true", help="Also index .dwg files via installed `cad` CLI.")
+    p_idx.add_argument("--no-ocr", action="store_true", help="Disable OCR fallback for scanned PDFs.")
     p_idx.add_argument("--workers", type=int, default=8, help="Parallel worker count (default: 8).")
     p_idx.add_argument("--force", action="store_true", help="Rebuild index from scratch.")
     p_idx.add_argument("--out", help="Write full JSON output to file.")
@@ -401,6 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_docs = sub.add_parser("docs", help="List indexed documents, revisions, and duplicates.")
     p_docs.add_argument("--dir", help="Project root directory (default: cwd).")
     p_docs.add_argument("--db", help="Custom SQLite DB path.")
+    p_docs.add_argument("--profile", default="auto", help="Project profile: auto, generic, isa-5.1, iec-61355, or JSON path.")
     p_docs.add_argument("--latest", action="store_true", help="Show only latest non-old revision per doc.")
     p_docs.add_argument("--code", help="Filter by doc code or path substring.")
     p_docs.add_argument("--type", help="Filter by extension: pdf, xlsx, dwg, docx.")
@@ -409,7 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_docs.add_argument("--out")
     p_docs.set_defaults(func=cmd_docs)
 
-    p_s = sub.add_parser("search", help="Full-text search (FTS5) across PDF text, PDF SHX annots, XLSX, DOCX, DWG.")
+    p_s = sub.add_parser("search", help="Full-text search (FTS5) across PDF text, PDF SHX annots, OCR, XLSX, DOCX, DWG, ZIP.")
     p_s.add_argument("query", help="Search term or phrase.")
     p_s.add_argument("--dir")
     p_s.add_argument("--db")
@@ -431,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_t.add_argument("--out")
     p_t.set_defaults(func=cmd_tag)
 
-    p_area = sub.add_parser("area", help="Trace an area or drawing: tags, cross-doc links, and cited &CR- docs.")
+    p_area = sub.add_parser("area", help="Trace an area or drawing: tags, cross-doc links, and cited doc codes.")
     p_area.add_argument("target", help="Area code, doc code, or path substring (e.g. 8003, ZC-8003).")
     p_area.add_argument("--dir", help="Project root directory (default: cwd).")
     p_area.add_argument("--db", help="Custom SQLite DB path.")
@@ -441,20 +475,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_area.add_argument("--out", help="Write full JSON output to file.")
     p_area.set_defaults(func=cmd_area)
 
-    p_bom = sub.add_parser("bom", help="Parse or cross-audit Memorial de Materiais (&CR-E-LB 7002).")
+    p_bom = sub.add_parser("bom", help="Parse or cross-audit material catalog / BOM.")
     bom_sub = p_bom.add_subparsers(dest="bom_cmd", required=True)
 
-    p_bp = bom_sub.add_parser("parse", help="Parse Memorial .xlsm/.xlsx/.pdf into structured JSON.")
-    p_bp.add_argument("file", help="Path to Memorial file.")
+    p_bp = bom_sub.add_parser("parse", help="Parse material catalog .xlsm/.xlsx/.pdf into structured JSON.")
+    p_bp.add_argument("file", help="Path to material catalog / BOM file.")
     p_bp.add_argument("--filter", help="Filter items by code/description/discipline substring.")
     p_bp.add_argument("--out")
     p_bp.set_defaults(func=cmd_bom_parse)
 
-    p_ba = bom_sub.add_parser("audit", help="Audit Memorial codes against indexed project lists & drawings.")
-    p_ba.add_argument("memorial", help="Path to Memorial .xlsm/.xlsx/.pdf.")
+    p_ba = bom_sub.add_parser("audit", help="Audit material catalog codes against indexed project lists & drawings.")
+    p_ba.add_argument("memorial", help="Path to material catalog / BOM file.")
     p_ba.add_argument("--dir", help="Project root directory.")
     p_ba.add_argument("--db")
-    p_ba.add_argument("--scope", help="Restrict audit to path substring (e.g. INSTRUMENTACAO).")
+    p_ba.add_argument("--profile", default="auto", help="Project profile: auto, generic, isa-5.1, iec-61355, or JSON path.")
+    p_ba.add_argument("--scope", help="Restrict audit to path substring.")
     p_ba.add_argument("--all-revs", action="store_true", help="Include older/obsolete revisions.")
     p_ba.add_argument("--out")
     p_ba.set_defaults(func=cmd_bom_audit)
@@ -471,9 +506,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rep = sub.add_parser("report", help="Generate multi-format audit report (md, csv, html, json) via IR.")
     p_rep.add_argument("dir", nargs="?", default=None, help="Project root directory (default: cwd).")
-    p_rep.add_argument("--scope", help="Restrict report to path substring (e.g. INSTRUMENTACAO).")
-    p_rep.add_argument("--memorial", help="Explicit path to Memorial/Catalog (.xlsm/.xlsx/.pdf).")
-    p_rep.add_argument("--profile", default="auto", help="Project profile: auto, generic, linde, or JSON path.")
+    p_rep.add_argument("--scope", help="Restrict report to path substring.")
+    p_rep.add_argument("--memorial", help="Explicit path to material catalog (.xlsm/.xlsx/.pdf).")
+    p_rep.add_argument("--profile", default="auto", help="Project profile: auto, generic, isa-5.1, iec-61355, or JSON path.")
     p_rep.add_argument("--format", default="md,csv,html,json", help="Comma-separated formats (default: md,csv,html,json).")
     p_rep.add_argument("--out-dir", help="Output directory (default: <dir>/.proj-reports/<scope_or_all>).")
     p_rep.add_argument("--all-revs", action="store_true", help="Include older/obsolete revisions.")
@@ -515,6 +550,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_io.add_argument("--strict", action="store_true", help="Exit non-zero when any audit issue exists.")
     p_io.add_argument("--out", help="Write full untruncated JSON audit report to file.")
     p_io.set_defaults(func=cmd_io_audit)
+
+    p_help = sub.add_parser("help", help="Show compact JSON verb catalog or per-verb runnable JSON schema.")
+    p_help.add_argument("verb", nargs="*", help="Verb name (e.g. io-audit, bom audit).")
+    p_help.add_argument("--json", action="store_true", help="Emit compact JSON verb catalog (<= 9.5 KB).")
+    p_help.add_argument("--schema", action="store_true", help="Emit runnable JSON skeleton (< 2 KB) for verb.")
+    p_help.set_defaults(func=cmd_help)
 
     return p
 

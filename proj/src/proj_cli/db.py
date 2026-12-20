@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import tempfile
 import time
+import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
+from .archive import inspect_zip_transmittal, read_zip_entry_bounded
 from .dwg_provider import extract_dwg_via_cad, plot_dwg_shx_pdf
-from .extractors import extract_file_worker, extract_pdf
+from .extractors import extract_bytes, extract_file_worker, extract_pdf
 from .paths import SUPPORTED_EXTS, long_path, parse_doc_metadata, sha256_file, strip_long_path
+from .profiles import load_profile
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -38,6 +42,7 @@ CREATE TABLE IF NOT EXISTS files (
     is_latest INTEGER DEFAULT 1,
     pages INTEGER DEFAULT 0,
     annots INTEGER DEFAULT 0,
+    ocr_status TEXT DEFAULT 'not_needed',
     status TEXT DEFAULT 'ok',
     error TEXT
 );
@@ -51,6 +56,7 @@ CREATE TABLE IF NOT EXISTS indexed_hashes (
     ext TEXT NOT NULL,
     pages INTEGER DEFAULT 0,
     annots INTEGER DEFAULT 0,
+    ocr_status TEXT DEFAULT 'not_needed',
     status TEXT DEFAULT 'ok',
     error TEXT
 );
@@ -94,6 +100,11 @@ def connect_db(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(long_path(db_path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA_SQL)
+    # Lightweight schema migration for pre-existing index DBs missing ocr_status
+    for table in ("files", "indexed_hashes"):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "ocr_status" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN ocr_status TEXT DEFAULT 'not_needed'")
     return conn
 
 
@@ -133,6 +144,8 @@ def index_project(
     with_dwg: bool = False,
     workers: int = 8,
     force: bool = False,
+    profile_name: str = "auto",
+    ocr_fallback: bool = True,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     lroot = long_path(project_dir)
@@ -143,27 +156,78 @@ def index_project(
         for r in conn.execute("SELECT rel_path, size, mtime, sha256 FROM files"):
             existing_files[r["rel_path"]] = (r["size"], r["mtime"], r["sha256"])
 
-    indexed_hashes: Dict[str, Tuple[int, int, str, Optional[str]]] = {}
+    indexed_hashes: Dict[str, Tuple[int, int, str, str, Optional[str]]] = {}
     if not force:
-        for r in conn.execute("SELECT sha256, pages, annots, status, error FROM indexed_hashes"):
-            indexed_hashes[r["sha256"]] = (r["pages"], r["annots"], r["status"], r["error"])
+        for r in conn.execute("SELECT sha256, pages, annots, ocr_status, status, error FROM indexed_hashes"):
+            indexed_hashes[r["sha256"]] = (
+                r["pages"],
+                r["annots"],
+                r["ocr_status"] or "not_needed",
+                r["status"],
+                r["error"],
+            )
     else:
         conn.executescript(
             "DELETE FROM files; DELETE FROM chunks; DELETE FROM chunks_fts; DELETE FROM entities; DELETE FROM indexed_hashes;"
         )
 
     discovered: List[Dict[str, Any]] = []
+    zip_refs: Dict[str, Tuple[str, str]] = {}  # sha256 -> (zip_abs_path, zip_info_name)
+    zip_security_skipped: List[Dict[str, str]] = []
+    zip_entries_discovered = 0
     seen_rel = set()
+    errors: List[Dict[str, str]] = []
+
     for dp, dns, fns in os.walk(lroot):
         dns[:] = [d for d in dns if not d.startswith(".proj-")]
         for fn in fns:
             if fn.startswith("~$"):
                 continue
             ext = os.path.splitext(fn)[1].lower()
-            if ext not in SUPPORTED_EXTS:
-                continue
             full = os.path.join(dp, fn)
             rel = os.path.relpath(full, lroot)
+
+            if ext == ".zip":
+                st = os.stat(full)
+                try:
+                    accepted, rejected = inspect_zip_transmittal(full, supported_exts=SUPPORTED_EXTS)
+                except Exception as exc:
+                    errors.append({"sha256": "", "path": strip_long_path(full), "error": f"zip error: {exc}"})
+                    continue
+                zip_rel_fwd = rel.replace("\\", "/")
+                for rej in rejected:
+                    zip_security_skipped.append(
+                        {"archive": zip_rel_fwd, "entry": rej["entry"], "reason": rej["reason"]}
+                    )
+                for zitem in accepted:
+                    inner = str(zitem["inner_path"])
+                    vrel = f"{zip_rel_fwd}!/{inner}"
+                    zsha = str(zitem["sha256"])
+                    zext = str(zitem["ext"])
+                    zsize = int(zitem["size"])
+                    seen_rel.add(vrel)
+                    zip_entries_discovered += 1
+                    meta = parse_doc_metadata(f"{zip_rel_fwd}/{inner}")
+                    discovered.append(
+                        {
+                            "rel_path": vrel,
+                            "abs_path": "",
+                            "ext": zext,
+                            "size": zsize,
+                            "mtime": st.st_mtime,
+                            "sha256": zsha,
+                            "from_zip": True,
+                            "zip_abs": full,
+                            "zip_info_name": str(zitem["zip_info_name"]),
+                            **meta,
+                        }
+                    )
+                    if zsha not in zip_refs:
+                        zip_refs[zsha] = (full, str(zitem["zip_info_name"]))
+                continue
+
+            if ext not in SUPPORTED_EXTS:
+                continue
             seen_rel.add(rel)
             st = os.stat(full)
             prev = existing_files.get(rel)
@@ -180,6 +244,7 @@ def index_project(
                     "size": st.st_size,
                     "mtime": st.st_mtime,
                     "sha256": sha,
+                    "from_zip": False,
                     **meta,
                 }
             )
@@ -191,32 +256,42 @@ def index_project(
 
     # Determine unique hashes needing extraction
     to_extract: Dict[str, Tuple[str, str]] = {}
-    dwg_to_extract: Dict[str, str] = {}
+    zip_to_extract: Dict[str, Tuple[str, str, str]] = {}  # sha -> (zip_abs, zip_info_name, ext)
+    dwg_to_extract: Dict[str, Tuple[str, bool, str]] = {}  # sha -> (path_or_zip, from_zip, zip_info_name)
     for item in discovered:
         sha = item["sha256"]
         ext = item["ext"]
         if sha in indexed_hashes:
-            if ext == ".dwg" and with_dwg and indexed_hashes[sha][2] == "skipped_dwg":
-                dwg_to_extract[sha] = item["abs_path"]
+            if ext == ".dwg" and with_dwg and indexed_hashes[sha][3] == "skipped_dwg":
+                if item.get("from_zip"):
+                    dwg_to_extract[sha] = (item["zip_abs"], True, item["zip_info_name"])
+                else:
+                    dwg_to_extract[sha] = (item["abs_path"], False, "")
             continue
         if ext == ".dwg":
             if with_dwg:
-                dwg_to_extract[sha] = item["abs_path"]
+                if item.get("from_zip"):
+                    dwg_to_extract[sha] = (item["zip_abs"], True, item["zip_info_name"])
+                else:
+                    dwg_to_extract[sha] = (item["abs_path"], False, "")
             else:
-                indexed_hashes[sha] = (0, 0, "skipped_dwg", "Run with --with-dwg to index via cad CLI")
+                indexed_hashes[sha] = (0, 0, "not_needed", "skipped_dwg", "Run with --with-dwg to index via cad CLI")
                 conn.execute(
-                    "INSERT OR REPLACE INTO indexed_hashes(sha256, ext, pages, annots, status, error) VALUES (?,?,?,?,?,?)",
-                    (sha, ext, 0, 0, "skipped_dwg", "Run with --with-dwg to index via cad CLI"),
+                    "INSERT OR REPLACE INTO indexed_hashes(sha256, ext, pages, annots, ocr_status, status, error) VALUES (?,?,?,?,?,?,?)",
+                    (sha, ext, 0, 0, "not_needed", "skipped_dwg", "Run with --with-dwg to index via cad CLI"),
                 )
+        elif item.get("from_zip"):
+            if sha not in to_extract and sha not in zip_to_extract:
+                zip_to_extract[sha] = (item["zip_abs"], item["zip_info_name"], ext)
         else:
             if sha not in to_extract:
                 to_extract[sha] = (item["abs_path"], ext)
+                zip_to_extract.pop(sha, None)
 
-    # Parallel extract PDF / XLSX / DOCX
+    # Parallel extract PDF / XLSX / DOCX from filesystem
     extracted_count = 0
-    errors: List[Dict[str, str]] = []
     if to_extract:
-        jobs = [(sha, ap, ext) for sha, (ap, ext) in to_extract.items()]
+        jobs = [(sha, ap, ext, ocr_fallback) for sha, (ap, ext) in to_extract.items()]
         max_w = max(1, min(workers, len(jobs), os.cpu_count() or 4))
         if max_w == 1 or len(jobs) <= 2:
             results = [extract_file_worker(j) for j in jobs]
@@ -227,29 +302,74 @@ def index_project(
         for sha, res, err in results:
             ext = to_extract[sha][1]
             status = "error" if err else "ok"
+            ocr_st = str(res.get("ocr_status") or "not_needed")
             if err:
                 errors.append({"sha256": sha[:12], "path": strip_long_path(to_extract[sha][0]), "error": err})
             _store_extracted(conn, sha, ext, res, status, err or None)
-            indexed_hashes[sha] = (res["pages"], res["annots"], status, err or None)
+            indexed_hashes[sha] = (res["pages"], res["annots"], ocr_st, status, err or None)
             extracted_count += 1
+
+    # In-memory extraction for unique .zip transmittal entries (zero extraction to project tree)
+    if zip_to_extract:
+        by_zip: Dict[str, List[Tuple[str, str, str]]] = {}
+        for sha, (zabs, zname, ext) in zip_to_extract.items():
+            by_zip.setdefault(zabs, []).append((sha, zname, ext))
+        for zabs, zentries in by_zip.items():
+            try:
+                with zipfile.ZipFile(long_path(zabs), "r") as zf:
+                    for sha, zname, ext in zentries:
+                        try:
+                            info = zf.getinfo(zname)
+                            raw_bytes = read_zip_entry_bounded(zf, info)
+                            res = extract_bytes(raw_bytes, ext, ocr_fallback=ocr_fallback)
+                            err = ""
+                        except Exception as exc:
+                            res = {"pages": 0, "annots": 0, "ocr_status": "not_needed", "chunks": [], "entities": []}
+                            err = str(exc)
+                        status = "error" if err else "ok"
+                        ocr_st = str(res.get("ocr_status") or "not_needed")
+                        if err:
+                            errors.append({"sha256": sha[:12], "path": f"{strip_long_path(zabs)}!/{zname}", "error": err})
+                        _store_extracted(conn, sha, ext, res, status, err or None)
+                        indexed_hashes[sha] = (res["pages"], res["annots"], ocr_st, status, err or None)
+                        extracted_count += 1
+            except Exception as exc:
+                for sha, zname, ext in zentries:
+                    err = f"zip open error: {exc}"
+                    res = {"pages": 0, "annots": 0, "ocr_status": "not_needed", "chunks": [], "entities": []}
+                    errors.append({"sha256": sha[:12], "path": f"{strip_long_path(zabs)}!/{zname}", "error": err})
+                    _store_extracted(conn, sha, ext, res, "error", err)
+                    indexed_hashes[sha] = (0, 0, "not_needed", "error", err)
 
     # Sequential DWG extraction via cad CLI (Ring 1B headless) when --with-dwg
     dwg_extracted = 0
     if dwg_to_extract:
         cache_dir = os.path.join(os.path.abspath(project_dir), ".proj-cache", "dxf")
-        for sha, ap in dwg_to_extract.items():
-            res, err = extract_dwg_via_cad(ap, sha, cache_dir)
+        for sha, (ap, from_zip, zname) in dwg_to_extract.items():
+            if from_zip:
+                with tempfile.TemporaryDirectory(prefix="proj_zip_dwg_") as td:
+                    tmp_dwg = os.path.join(td, f"{sha[:16]}.dwg")
+                    try:
+                        with zipfile.ZipFile(long_path(ap), "r") as zf:
+                            data = read_zip_entry_bounded(zf, zf.getinfo(zname))
+                        with open(tmp_dwg, "wb") as out_f:
+                            out_f.write(data)
+                        res, err = extract_dwg_via_cad(tmp_dwg, sha, cache_dir)
+                    except Exception as exc:
+                        res, err = {"pages": 0, "annots": 0, "chunks": [], "entities": []}, str(exc)
+            else:
+                res, err = extract_dwg_via_cad(ap, sha, cache_dir)
             status = "error" if err else "ok"
             if err:
                 errors.append({"sha256": sha[:12], "path": strip_long_path(ap), "error": err})
             _store_extracted(conn, sha, ".dwg", res, status, err or None)
-            indexed_hashes[sha] = (res["pages"], res["annots"], status, err or None)
+            indexed_hashes[sha] = (res["pages"], res["annots"], "not_needed", status, err or None)
             dwg_extracted += 1
 
     # Upsert files table
     file_rows = []
     for item in discovered:
-        ih = indexed_hashes.get(item["sha256"], (0, 0, "ok", None))
+        ih = indexed_hashes.get(item["sha256"], (0, 0, "not_needed", "ok", None))
         file_rows.append(
             (
                 item["rel_path"],
@@ -268,38 +388,51 @@ def index_project(
                 ih[1],
                 ih[2],
                 ih[3],
+                ih[4],
             )
         )
     conn.executemany(
         """
         INSERT INTO files(
             rel_path, ext, size, mtime, sha256, doc_code, rev, rev_num,
-            emissao, emissao_rank, source_rank, is_old, pages, annots, status, error
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            emissao, emissao_rank, source_rank, is_old, pages, annots, ocr_status, status, error
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(rel_path) DO UPDATE SET
             size=excluded.size, mtime=excluded.mtime, sha256=excluded.sha256,
             doc_code=excluded.doc_code, rev=excluded.rev, rev_num=excluded.rev_num,
             emissao=excluded.emissao, emissao_rank=excluded.emissao_rank,
             source_rank=excluded.source_rank, is_old=excluded.is_old,
-            pages=excluded.pages, annots=excluded.annots, status=excluded.status, error=excluded.error
+            pages=excluded.pages, annots=excluded.annots, ocr_status=excluded.ocr_status,
+            status=excluded.status, error=excluded.error
         """,
         file_rows,
     )
 
     _recompute_latest(conn)
     shx_enriched = _enrich_zero_annot_pdfs_from_dwg(conn, project_dir)
+    resolved_prof = load_profile(profile_name, conn)
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('project_dir', ?)", (os.path.abspath(project_dir),))
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('indexed_at', ?)", (str(int(time.time())),))
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('profile', ?)", (str(resolved_prof.get("name", "generic")),))
     conn.commit()
+
+    ocr_applied = conn.execute("SELECT COUNT(*) FROM files WHERE ocr_status = 'applied'").fetchone()[0]
+    ocr_skipped = conn.execute("SELECT COUNT(*) FROM files WHERE ocr_status = 'skipped_no_engine'").fetchone()[0]
 
     stats = {
         "projectDir": os.path.abspath(project_dir),
         "dbPath": os.path.abspath(db_path),
+        "profile": str(resolved_prof.get("name", "generic")),
         "elapsedSec": round(time.perf_counter() - t0, 2),
         "totalFiles": len(discovered),
         "uniqueHashes": len({i["sha256"] for i in discovered}),
         "extractedNow": extracted_count,
         "dwgExtractedNow": dwg_extracted,
+        "zipEntriesIndexed": zip_entries_discovered,
+        "zipSecuritySkipped": len(zip_security_skipped),
+        "zipSecurityDetails": zip_security_skipped[:10],
+        "ocrApplied": ocr_applied,
+        "ocrSkippedNoEngine": ocr_skipped,
         "shxEnrichedFromDwg": shx_enriched,
         "removedFiles": len(removed),
         "totalChunks": conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
@@ -412,11 +545,12 @@ def _store_extracted(
     status: str,
     error: Optional[str],
 ) -> None:
+    ocr_st = str(res.get("ocr_status") or "not_needed")
     conn.execute("DELETE FROM chunks WHERE sha256 = ?", (sha,))
     conn.execute("DELETE FROM entities WHERE sha256 = ?", (sha,))
     conn.execute(
-        "INSERT OR REPLACE INTO indexed_hashes(sha256, ext, pages, annots, status, error) VALUES (?,?,?,?,?,?)",
-        (sha, ext, res["pages"], res["annots"], status, error),
+        "INSERT OR REPLACE INTO indexed_hashes(sha256, ext, pages, annots, ocr_status, status, error) VALUES (?,?,?,?,?,?,?)",
+        (sha, ext, res["pages"], res["annots"], ocr_st, status, error),
     )
     if res["chunks"]:
         cur = conn.cursor()

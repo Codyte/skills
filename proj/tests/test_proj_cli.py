@@ -229,8 +229,8 @@ class TestBomAndDittoScopeFiltering(unittest.TestCase):
                         ["INS-01", "INSTRUMENT SUPPLIER"],
                         ["VEN-01", "BY VENDOR"],
                         ["CLI-01", "Client"],
-                        ["LND-01", "LINDE"],
-                        ["ARA-01", "arauco"],
+                        ["LND-01", "OWNER"],
+                        ["OWN-01", "BY CLIENT"],
                         ["B-01", "IFC"],
                         ["B-02", "IFQ"],
                         ["B-03", "ISSUE"],
@@ -260,8 +260,8 @@ class TestBomAndDittoScopeFiltering(unittest.TestCase):
                     "INSTRUMENT SUPPLIER": 1,
                     "BY VENDOR": 1,
                     "CLIENT": 1,
-                    "LINDE": 1,
-                    "ARAUCO": 1,
+                    "OWNER": 1,
+                    "BY CLIENT": 1,
                 },
             )
 
@@ -286,7 +286,7 @@ class TestBomAndDittoScopeFiltering(unittest.TestCase):
             self.assertEqual(audit["missingFromMemorial"][0]["codigo"], "CBL-999")
             self.assertEqual(audit["missingFromMemorial"][0]["occurrences"], 2)
             self.assertEqual(audit["scopeLabels"]["BY SKID SUPPLIER"], 2)
-            self.assertEqual(audit["scopeLabels"]["LINDE"], 1)
+            self.assertEqual(audit["scopeLabels"]["OWNER"], 1)
 
             rc_bp, out_bp = _run_cli(["bom", "parse", str(memorial), "--filter", "CBL-002"])
             self.assertEqual(rc_bp, 0)
@@ -398,19 +398,23 @@ class TestIndexSearchTagAndArea(unittest.TestCase):
 
 class TestProfilesAndReport(unittest.TestCase):
     def test_classify_doc_role_and_detect_profile(self) -> None:
-        linde = load_profile("linde")
+        iec = load_profile("iec-61355")
+        isa = load_profile("isa-5.1")
         generic = load_profile("generic")
 
-        self.assertEqual(classify_doc_role("01/&CR-E-LB 7002_Rev.0.xlsm", "&CR-E-LB 7002", ".xlsm", linde), "catalog")
+        self.assertEqual(classify_doc_role("01/&CR-E-LB 7002_Rev.0.xlsm", "&CR-E-LB 7002", ".xlsm", iec), "catalog")
         self.assertEqual(classify_doc_role("02/Lista de Materiais.xlsx", None, ".xlsx", generic), "catalog")
-        self.assertEqual(classify_doc_role("02/&CR-J-LC 8001.xlsx", "&CR-J-LC 8001", ".xlsx", linde), "cable_list")
+        self.assertEqual(classify_doc_role("02/&CR-J-LC 8001.xlsx", "&CR-J-LC 8001", ".xlsx", iec), "cable_list")
         self.assertEqual(classify_doc_role("02/Planta_Baixa_Area1.pdf", None, ".pdf", generic), "layout")
-        self.assertEqual(classify_doc_role("02/&CR-J-ZC 8003.pdf", "&CR-J-ZC 8003", ".pdf", linde), "layout")
-        self.assertEqual(classify_doc_role("02/&CR-J-ZH 8005.pdf", "&CR-J-ZH 8005", ".pdf", linde), "typical")
-        self.assertEqual(classify_doc_role("02/&CR-P-FP 1001_PID.pdf", "&CR-P-FP 1001", ".pdf", linde), "pid")
+        self.assertEqual(classify_doc_role("02/&CR-J-ZC 8003.pdf", "&CR-J-ZC 8003", ".pdf", iec), "layout")
+        self.assertEqual(classify_doc_role("02/&CR-J-ZH 8005.pdf", "&CR-J-ZH 8005", ".pdf", iec), "typical")
+        self.assertEqual(classify_doc_role("02/&CR-P-FP 1001_PID.pdf", "&CR-P-FP 1001", ".pdf", iec), "pid")
         self.assertEqual(classify_doc_role("05/Folha de Dados PT.pdf", None, ".pdf", generic), "datasheet")
         self.assertEqual(classify_doc_role("03/Cotacao_SOV_Rev0.xlsx", None, ".xlsx", generic), "quotation")
-        self.assertEqual(classify_doc_role("02/&CR-E-SD 7001 Memorial Descritivo.pdf", "&CR-E-SD 7001", ".pdf", linde), "spec")
+        self.assertEqual(classify_doc_role("02/&CR-E-SD 7001 Memorial Descritivo.pdf", "&CR-E-SD 7001", ".pdf", iec), "spec")
+        self.assertEqual(classify_doc_role("01/ISA-5.1_IO_LIST.xlsx", None, ".xlsx", isa), "catalog")
+        self.assertEqual(classify_doc_role("02/LOOP-TYP-01.pdf", None, ".pdf", isa), "typical")
+        self.assertEqual(classify_doc_role("03/DS-PIT-101.pdf", None, ".pdf", isa), "datasheet")
         # Portuguese "bomba" (pump) must NOT match \bbom\b catalog keyword
         self.assertEqual(classify_doc_role("05/Manual_Bomba_Centrifuga.pdf", None, ".pdf", generic), "datasheet")
         self.assertEqual(classify_doc_role("06/Foto_Campo_01.pdf", None, ".pdf", generic), "other")
@@ -427,7 +431,7 @@ class TestProfilesAndReport(unittest.TestCase):
                         (f"f{i}.pdf", ".pdf", 10, 1.0, f"sha{i}", f"&CR-J-ZC 800{i}"),
                     )
                 conn.commit()
-                self.assertEqual(detect_profile(conn), "linde")
+                self.assertEqual(detect_profile(conn), "iec-61355")
 
                 # Custom JSON profile loading
                 prof_file = root / "custom_profile.json"
@@ -484,7 +488,7 @@ class TestProfilesAndReport(unittest.TestCase):
             conn = connect_db(str(db_path))
             try:
                 model = build_report_model(conn, profile_name="auto", scope="02 - Inst")
-                self.assertEqual(model["meta"]["profileUsed"], "linde")
+                self.assertEqual(model["meta"]["profileUsed"], "iec-61355")
                 self.assertEqual(model["catalogAudit"]["summary"]["lcCodesMatchedInMemorial"], 1)
                 self.assertEqual(model["catalogAudit"]["summary"]["lcCodesMissingFromMemorial"], 1)
                 self.assertEqual(model["inventory"]["missingDocRefs"][0]["docRef"], "&CR-J-ZK 8009")
@@ -545,7 +549,7 @@ class TestProfilesAndReport(unittest.TestCase):
             rc_rep, out_rep = _run_cli(["report", str(root), "--scope", "02 - Inst"])
             self.assertEqual(rc_rep, 0)
             self.assertEqual(out_rep["verb"], "report")
-            self.assertEqual(out_rep["data"]["profileUsed"], "linde")
+            self.assertEqual(out_rep["data"]["profileUsed"], "iec-61355")
             self.assertTrue((root / ".proj-reports" / "02_-_Inst" / "report.html").is_file())
 
     def test_tag_normalization_isa_decode_doc_title_and_with_crops(self) -> None:
@@ -688,7 +692,7 @@ class TestProfilesAndReport(unittest.TestCase):
                 )
                 conn.commit()
 
-                model = build_report_model(conn, profile_name="linde", scope="02 - Inst")
+                model = build_report_model(conn, profile_name="iec-61355", scope="02 - Inst")
                 cat_by_code = {c["codigo"]: c for c in model["catalogAudit"]["catalogItems"]}
                 # COND-002 appears in .pdf + .dwg of &CR-J-ZC 8003 -> must count as 1 unique doc!
                 self.assertEqual(cat_by_code["COND-002"]["status"], "USED_IN_SCOPE")
@@ -824,7 +828,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     )
                 conn.commit()
 
-                model = build_report_model(conn, profile_name="linde", scope="02 - Inst")
+                model = build_report_model(conn, profile_name="iec-61355", scope="02 - Inst")
                 q_by_code = {r["codigo"]: r for r in model["quantifiedBom"]}
                 self.assertEqual(q_by_code["CBL-1P"]["totalQty"], 75.5)
                 self.assertEqual(q_by_code["CBL-1P"]["unit"], "m")
@@ -939,7 +943,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(out_dir),
                     formats=("json", "html", "csv"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope="02 - Inst",
                     with_crops=True,
                     max_crops=20,
@@ -1022,7 +1026,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope="02 - Inst",
                     with_crops=True,
                     max_crops=20,
@@ -1121,7 +1125,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope="02 - Inst",
                     with_crops=True,
                     max_crops=10,
@@ -1218,7 +1222,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -1331,7 +1335,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope="02 - Inst",
                     with_crops=True,
                     max_crops=10,
@@ -1406,7 +1410,7 @@ class TestProfilesAndReport(unittest.TestCase):
             rep_dir = proj_dir / ".proj-reports" / "out"
             conn = connect_db(str(db_path))
             try:
-                generate_report(conn, str(rep_dir), formats=("html",), profile_name="linde", scope="ALL")
+                generate_report(conn, str(rep_dir), formats=("html",), profile_name="iec-61355", scope="ALL")
             finally:
                 conn.close()
 
@@ -1507,7 +1511,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -1560,7 +1564,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -1632,7 +1636,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -1694,7 +1698,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -1774,7 +1778,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -1826,7 +1830,7 @@ class TestProfilesAndReport(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -1997,8 +2001,8 @@ class TestHookupAudit(unittest.TestCase):
             'TUBING 1/2" x 0.049" (1.24mm) [PNEUM]',
         )
         self.assertEqual(
-            _canonical_bom_key("&CR-J-ZH 8002", 4, "MANIFOLD 3 VIAS", '1/2"', "P/LINDE"),
-            "P/LINDE",
+            _canonical_bom_key("&CR-J-ZH 8002", 4, "MANIFOLD 3 VIAS", '1/2"', "P/CLIENT"),
+            "BY_CLIENT",
         )
         self.assertEqual(
             _canonical_bom_key("&CR-J-ZH 8002", 12, "MANGUEIRA HIDRAULICA", '1 1/2"', ""),
@@ -2122,8 +2126,8 @@ class TestHookupAudit(unittest.TestCase):
                 assert audit is not None
 
                 # Swagelok content filter must reject 001_TRANSFORMADOR_SOLO.pdf and select 10112026_SOLO_SWAGELOK.pdf
-                self.assertIn("10112026_SOLO_SWAGELOK.pdf", audit["summary"]["soloQuoteRelPath"])
-                self.assertNotIn("001_TRANSFORMADOR_SOLO.pdf", audit["summary"]["soloQuoteRelPath"])
+                self.assertIn("10112026_SOLO_SWAGELOK.pdf", audit["summary"]["vendorQuoteRelPath"])
+                self.assertNotIn("001_TRANSFORMADOR_SOLO.pdf", audit["summary"]["vendorQuoteRelPath"])
                 self.assertEqual(audit["summary"]["totalItems"], 44)
 
                 by_key = {it["key"]: it for it in audit["items"]}
@@ -2142,7 +2146,7 @@ class TestHookupAudit(unittest.TestCase):
                 self.assertEqual(by_key["SS-810-1-8 [PNEUM]"]["qtdSolo"], 0.0)
                 self.assertEqual(by_key["SS-810-1-8 [PNEUM]"]["status"], "FALTANDO")
                 # Forced statuses preserved
-                self.assertEqual(by_key["P/LINDE"]["status"], "LINDE")
+                self.assertEqual(by_key["BY_CLIENT"]["status"], "OWNER")
                 self.assertEqual(by_key["SS-810-1-4"]["status"], "ERRO_ZH")
 
                 # Sensor dossier combines Processo (ZH 8002) + Eletrico (ZH 8006) for PT-800
@@ -2160,7 +2164,7 @@ class TestHookupAudit(unittest.TestCase):
                 self.assertIn("&CR-J-ZH 8001", p2d_codes)
                 self.assertIn("&CR-J-ZH 8002", p2d_codes)
                 self.assertIn("&CR-J-ZH 8006", p2d_codes)
-                self.assertIn("COTAÇÃO SOLO (Swagelok)", p2d_codes)
+                self.assertIn("COTAÇÃO (Tubing)", p2d_codes)
                 for d in audit["p2dDocs"]:
                     self.assertEqual(d["p2dGroup"], "03 · Típicos & Cotação (Tubing / Hook-up)")
 
@@ -2169,7 +2173,7 @@ class TestHookupAudit(unittest.TestCase):
                     conn,
                     str(rep_dir),
                     formats=("json", "html"),
-                    profile_name="linde",
+                    profile_name="iec-61355",
                     scope=None,
                     with_crops=True,
                     max_crops=10,
@@ -2653,6 +2657,220 @@ class TestIoAudit(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertFalse(out["ok"])
             self.assertIn("io-manifest/v1", out["error"])
+
+
+class TestCommercialGradePhase2(unittest.TestCase):
+    def test_builtin_json_profiles_isa_detect_and_index_profile_flag(self) -> None:
+        from proj_cli.profiles import BUILTIN_PROFILE_NAMES, BUILTIN_PROFILES, list_profiles
+
+        self.assertEqual(BUILTIN_PROFILE_NAMES, ("generic", "isa-5.1", "iec-61355"))
+        for name in BUILTIN_PROFILE_NAMES:
+            self.assertIn(name, BUILTIN_PROFILES)
+            self.assertEqual(BUILTIN_PROFILES[name]["name"], name)
+        self.assertEqual(len(list_profiles()), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Detect isa-5.1 when >= 5 distinct ISA instrument tags exist without IEC 61355 doc codes
+            _make_pdf(root / "loop_notes.pdf", ["PIT-101 PT-102 TIT-103 FIT-104 LIT-105 XV-106"])
+            rc, out = _run_cli(["index", str(root), "--workers", "1", "--profile", "auto"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out["data"]["profile"], "isa-5.1")
+
+            # Custom JSON profile path passed to --profile
+            custom = root / "plant-profile.json"
+            custom.write_text(
+                json.dumps({"name": "my-mill", "extends": "isa-5.1", "roleKeywords": {"pid": ["esquema_p"]}}),
+                encoding="utf-8",
+            )
+            rc2, out2 = _run_cli(["index", str(root), "--workers", "1", "--profile", str(custom)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(out2["data"]["profile"], "my-mill")
+
+    def test_zip_transmittal_indexing_dedup_and_security_guards(self) -> None:
+        import zipfile
+        from proj_cli.archive import inspect_zip_transmittal, validate_zip_entry_name
+
+        # Zip-slip rejections
+        for bad in ("../evil.pdf", "a/../../evil.pdf", "/etc/passwd.pdf", "C:\\Windows\\bad.pdf", "dir\\..\\bad.pdf", "x\x00.pdf"):
+            with self.assertRaises(ValueError):
+                validate_zip_entry_name(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create loose PDF + duplicate copy inside zip + unique PDF/XLSX/DOCX inside zip + malicious zip-slip entry
+            loose_pdf = root / "loose_plan.pdf"
+            _make_pdf(loose_pdf, ["SHARED-DOC PIT-700"])
+            loose_bytes = loose_pdf.read_bytes()
+
+            unique_pdf_path = root / "_tmp_unique.pdf"
+            _make_pdf(unique_pdf_path, ["TRANSMITTAL-ONLY FIT-800"])
+            unique_pdf_bytes = unique_pdf_path.read_bytes()
+            unique_pdf_path.unlink()
+
+            xlsx_tmp = root / "_tmp_io.xlsx"
+            _make_xlsx(xlsx_tmp, {"IO": [["TAG", "ADDRESS", "DIRECTION"], ["TT-900", "%IW12", "AI"]]})
+            xlsx_bytes = xlsx_tmp.read_bytes()
+            xlsx_tmp.unlink()
+
+            zpath = root / "transmittal_01.zip"
+            with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("drawings/dup_plan.pdf", loose_bytes)
+                zf.writestr("drawings/new_pid.pdf", unique_pdf_bytes)
+                zf.writestr("lists/io_sheet.xlsx", xlsx_bytes)
+                zf.writestr("../escape.pdf", b"%PDF-1.4 bad")
+                zf.writestr("/abs/escape.pdf", b"%PDF-1.4 bad")
+
+            rc, out = _run_cli(["index", str(root), "--workers", "1", "--force"])
+            self.assertEqual(rc, 0)
+            data = out["data"]
+            self.assertEqual(data["zipEntriesIndexed"], 3)
+            self.assertEqual(data["zipSecuritySkipped"], 2)
+            # 4 files total (1 loose + 3 zip), 3 unique hashes because dup_plan.pdf == loose_plan.pdf
+            self.assertEqual(data["totalFiles"], 4)
+            self.assertEqual(data["uniqueHashes"], 3)
+            # Ensure no extraction polluted project root
+            self.assertFalse((root / "drawings").exists())
+            self.assertFalse((root / "lists").exists())
+
+            # Virtual path format archive.zip!/inner/path.pdf & searchable
+            rc_s, out_s = _run_cli(["search", "FIT-800", "--dir", str(root)])
+            self.assertEqual(rc_s, 0)
+            self.assertTrue(any(h["rel_path"] == "transmittal_01.zip!/drawings/new_pid.pdf" for h in out_s["data"]["hits"]))
+
+            # Zip-bomb checks (ratio & entry count & entry size)
+            bomb_zip = root / "bomb.zip"
+            with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("zeros.pdf", b"\x00" * (2 * 1024 * 1024))
+            acc_r, rej_r = inspect_zip_transmittal(str(bomb_zip), max_ratio=20.0)
+            self.assertEqual(acc_r, [])
+            self.assertTrue(any("zip_bomb_ratio" in r["reason"] for r in rej_r))
+
+            acc_s, rej_s = inspect_zip_transmittal(str(bomb_zip), max_entry_bytes=1024)
+            self.assertEqual(acc_s, [])
+            self.assertTrue(any("zip_bomb_entry_size" in r["reason"] for r in rej_s))
+
+            many_zip = root / "many.zip"
+            with zipfile.ZipFile(many_zip, "w") as zf:
+                for i in range(5):
+                    zf.writestr(f"f{i}.pdf", b"%PDF-1.4")
+            acc_c, rej_c = inspect_zip_transmittal(str(many_zip), max_entries=3)
+            self.assertEqual(acc_c, [])
+            self.assertTrue(any("zip_bomb_entry_count" in r["reason"] for r in rej_c))
+
+    def test_ocr_fallback_skipped_and_mocked_applied(self) -> None:
+        from unittest.mock import patch
+        from proj_cli.extractors import extract_pdf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create scanned PDF: blank page with 0 text chars and 0 SHX annots
+            scan_pdf = root / "scanned.pdf"
+            doc = pymupdf.open()
+            doc.new_page(width=400, height=300)
+            doc.save(str(scan_pdf))
+            doc.close()
+
+            # 1) No OCR engine -> graceful skipped_no_engine without crash
+            with patch("proj_cli.extractors._find_ocr_engine", return_value=(None, None)):
+                res_skip = extract_pdf(str(scan_pdf))
+            self.assertEqual(res_skip["ocr_status"], "skipped_no_engine")
+            self.assertEqual(res_skip["chunks"], [])
+
+            # 2) Mocked OCR engine -> applied, extracts pdf_ocr chunk + entities
+            with patch("proj_cli.extractors._find_ocr_engine", return_value=("pytesseract", object())), patch(
+                "proj_cli.extractors._run_ocr_on_page", return_value="SCANNED TAG PIT-901 PRESSURE TRANSMITTER"
+            ):
+                res_ok = extract_pdf(str(scan_pdf))
+            self.assertEqual(res_ok["ocr_status"], "applied")
+            self.assertEqual(len(res_ok["chunks"]), 1)
+            self.assertEqual(res_ok["chunks"][0]["kind"], "pdf_ocr")
+            self.assertTrue(any(e["value"] == "PIT-901" for e in res_ok["entities"]))
+
+            # 3) Normal text PDF -> not_needed
+            txt_pdf = root / "text.pdf"
+            _make_pdf(txt_pdf, ["NORMAL TEXT PT-100"])
+            res_txt = extract_pdf(str(txt_pdf))
+            self.assertEqual(res_txt["ocr_status"], "not_needed")
+
+            # 4) index --no-ocr records ocr_status=skipped_no_engine cleanly
+            rc, out = _run_cli(["index", str(root), "--workers", "1", "--no-ocr", "--force"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out["data"]["ocrSkippedNoEngine"], 1)
+
+    def test_help_json_catalog_and_all_verb_schemas(self) -> None:
+        import subprocess
+        from proj_cli.schema import list_all_verbs
+
+        rc, out = _run_cli(["help", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        raw_cat = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertLessEqual(len(raw_cat), 9500)
+        self.assertEqual(out["data"]["profiles"], ["generic", "isa-5.1", "iec-61355"])
+        listed = {v["verb"] for v in out["data"]["verbs"]}
+        for v in list_all_verbs():
+            self.assertIn(v, listed)
+            parts = ["help"] + v.split() + ["--schema"]
+            rc_v, out_v = _run_cli(parts)
+            self.assertEqual(rc_v, 0, msg=f"schema failed for {v}: {out_v}")
+            raw_v = json.dumps(out_v, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.assertLess(len(raw_v), 2048, msg=f"schema for {v} exceeded 2 KB: {len(raw_v)} B")
+            self.assertIn("example", out_v["data"])
+
+        # Verify `python -m proj_cli` entrypoint works directly
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC)
+        proc = subprocess.run([sys.executable, "-m", "proj_cli", "help", "--json"], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertLessEqual(len(proc.stdout.encode("utf-8")), 9500)
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+
+    def test_inline_cap_9500_bytes_across_verbs_and_scrub_check(self) -> None:
+        import io
+        import subprocess
+        from contextlib import redirect_stdout
+        from proj_cli.paths import emit_json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Generate 220 docs with quoted/unicode descriptions to trigger spill on docs & search
+            for i in range(120):
+                _make_pdf(root / f"DOC_{i:03d}.pdf", [f'TAG-"X{i:03d}" descrição técnica avançada ' + ("A" * 120)])
+            rc_idx, _ = _run_cli(["index", str(root), "--workers", "1", "--force"])
+            self.assertEqual(rc_idx, 0)
+
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SRC)
+            env.pop("PROJ_OUTPUT_LIMIT", None)
+            env.pop("START_CLI_OUTPUT_LIMIT", None)
+            env.pop("OC_BUDGET", None)
+            for cmd in (
+                [sys.executable, "-m", "proj_cli", "docs", "--dir", str(root), "--limit", "120"],
+                [sys.executable, "-m", "proj_cli", "search", "descrição", "--dir", str(root), "--limit", "120"],
+            ):
+                proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                out_bytes = len(proc.stdout.encode("utf-8"))
+                self.assertLessEqual(out_bytes, 9500, msg=f"{cmd} exceeded 9500 B: {out_bytes}")
+                parsed = json.loads(proc.stdout)
+                self.assertTrue(parsed["truncated"])
+                self.assertTrue(Path(parsed["spillPath"]).is_file())
+
+            # Direct emit_json stress check with heavily escaped quotes and unicode
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                emit_json("stress", {"items": ['"quote"\\slash\\ção' * 10 for _ in range(300)]}, project_dir=str(root), max_bytes=9500)
+            out_s = buf.getvalue()
+            self.assertLessEqual(len(out_s.encode("utf-8")), 9500)
+            env_s = json.loads(out_s)
+            self.assertTrue(env_s["truncated"])
+            self.assertTrue(Path(env_s["spillPath"]).is_file())
+
+        # Run scrub-check.py and confirm exit 0 / 0 hits
+        scrub = subprocess.run([sys.executable, str(ROOT / "scripts" / "scrub-check.py")], capture_output=True, text=True)
+        self.assertEqual(scrub.returncode, 0, msg=scrub.stdout + scrub.stderr)
+        self.assertIn("0 hit(s)", scrub.stdout)
 
 
 if __name__ == "__main__":

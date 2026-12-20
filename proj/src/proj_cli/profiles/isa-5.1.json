@@ -1,0 +1,22 @@
+{
+  "name": "isa-5.1",
+  "extends": "generic",
+  "description": "ISA-5.1 instrumentation loop, I/O list, datasheet, and P&ID profile.",
+  "docCodePatterns": {
+    "spec": ["(?:^|[^A-Za-z0-9])ISA[-_\\s]?5\\.?1[-_\\s]?SPEC(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])INST[-_\\s]?SPEC(?:$|[^A-Za-z0-9])"],
+    "catalog": ["(?:^|[^A-Za-z0-9])INST(?:RUMENT)?[-_\\s]?INDEX(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])IO[-_\\s]?LIST(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])I/O[-_\\s]?LIST(?:$|[^A-Za-z0-9])"],
+    "cable_list": ["(?:^|[^A-Za-z0-9])LOOP[-_\\s]?DIAG(?:RAM)?(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])INST[-_\\s]?CABLE(?:$|[^A-Za-z0-9])"],
+    "typical": ["(?:^|[^A-Za-z0-9])HOOK[-_\\s]?UP(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])LOOP[-_\\s]?TYP(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])MOUNT(?:ING)?[-_\\s]?TYP(?:$|[^A-Za-z0-9])"],
+    "pid": ["(?:^|[^A-Za-z0-9])P&ID(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])PFD(?:$|[^A-Za-z0-9])", "(?:^|[^A-Za-z0-9])PID[-_\\s]?\\d+(?:$|[^A-Za-z0-9])"],
+    "datasheet": ["(?:^|[^A-Za-z0-9])DS[-_\\s]?(?:PIT|PT|TIT|TT|FIT|FT|LIT|LT|AIT|AT|PSV|XV|FV|PV|TV|LV)(?:$|[^A-Za-z0-9])"]
+  },
+  "roleKeywords": {
+    "spec": ["instrument specification", "control philosophy", "cause and effect"],
+    "catalog": ["instrument index", "i/o list", "io list", "lista de instrumentos", "lista de i/o"],
+    "typical": ["hook-up", "hookup", "installation detail", "detalhe de montagem"],
+    "datasheet": ["instrument datasheet", "valve datasheet"]
+  },
+  "roleRegexes": {
+    "catalog": ["\\bio[-_\\s]?list\\b", "\\bloop[-_\\s]?list\\b"]
+  }
+}

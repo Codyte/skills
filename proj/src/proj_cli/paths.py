@@ -10,11 +10,12 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-DOC_CODE_RE = re.compile(r"(&CR-[A-Z]-[A-Z]{2}\s*\d+(?:\.\d+)?)", re.IGNORECASE)
+DOC_CODE_RE = re.compile(r"(&[A-Z0-9]{2,4}-[A-Z]-[A-Z]{2}\s*\d+(?:\.\d+)?)", re.IGNORECASE)
 REV_RE = re.compile(r"(?:\((?:PT|EN|ES)\))?[_\s-]*(?:Rev\.?\s*)?(\d+(?:\.\d+)?)(?=\s*(?:-|\.|_|$))", re.IGNORECASE)
-EMISSAO_RE = re.compile(r"(EMISSAO-[A-Z]|Revisao[_\s-]?\d+)", re.IGNORECASE)
+EMISSAO_RE = re.compile(r"(EMISSAO-[A-Z]|Revisao[_\s-]?\d+|ISSUE[-_]?[A-Z]|REV(?:ISION)?[_\s-]?\d+)", re.IGNORECASE)
 
 SUPPORTED_EXTS = {".pdf", ".xlsx", ".xlsm", ".docx", ".dwg"}
+DEFAULT_INLINE_LIMIT_BYTES = 9500
 
 
 def long_path(p: str | os.PathLike[str]) -> str:
@@ -50,7 +51,7 @@ def sha256_file(path: str, chunk_size: int = 1 << 20) -> str:
 
 
 def parse_doc_metadata(rel_path: str) -> Dict[str, Any]:
-    """Extract Linde/engineering doc code, revision, emission, and obsolete flag from path."""
+    """Extract engineering doc code, revision, emission, and obsolete flag from path."""
     norm = rel_path.replace("/", "\\")
     parts_lower = [p.lower() for p in norm.split("\\")]
     fname = os.path.basename(norm)
@@ -103,12 +104,12 @@ def parse_doc_metadata(rel_path: str) -> Dict[str, Any]:
             m_rn = re.search(r"(\d+)", emissao)
             emissao_rank = 15 + (int(m_rn.group(1)) if m_rn else 0)
 
-    # Prefer official Recebidos_OneDrive / Revisao_2 over personal mirrors when tied
+    # Prefer official/issued folders over personal mirrors/backups when tied
     source_rank = 2
     low = norm.lower()
-    if "recebidos_onedrive" in low:
+    if any(tok in low for tok in ("recebidos_onedrive", "official", "issued", "transmittal")):
         source_rank = 3
-    elif "onedrive_1_" in low or "automacao_jgabriel" in low:
+    elif any(tok in low for tok in ("onedrive_1_", "backup", "mirror", "copy")):
         source_rank = 1
 
     return {
@@ -133,7 +134,7 @@ def output_limit_bytes() -> int:
             return int(val)
     if any(k.startswith("ANTIGRAVITY_") for k in os.environ):
         return 9000
-    return 24000
+    return DEFAULT_INLINE_LIMIT_BYTES
 
 
 def emit_json(
@@ -144,8 +145,9 @@ def emit_json(
     error: Optional[str] = None,
     out_path: Optional[str] = None,
     project_dir: Optional[str] = None,
+    max_bytes: Optional[int] = None,
 ) -> int:
-    """Emit deterministic JSON respecting /onecall byte budget; spill full payload if oversized."""
+    """Emit deterministic JSON respecting /onecall byte budget (<= 9.5 KB); spill full payload if oversized."""
     payload: Dict[str, Any] = {"ok": ok, "verb": verb, "data": data}
     if error:
         payload["error"] = error
@@ -157,32 +159,49 @@ def emit_json(
         with open(lp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
         summary = {"ok": ok, "verb": verb, "writtenTo": strip_long_path(os.path.abspath(out_path)), "bytes": len(raw.encode("utf-8"))}
-        sys.stdout.write(json.dumps(summary, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(summary, ensure_ascii=False, separators=(",", ":")) + "\n")
         return 0 if ok else 1
 
-    limit = output_limit_bytes()
+    limit = output_limit_bytes() if max_bytes is None else max_bytes
     raw_bytes = raw.encode("utf-8")
     if len(raw_bytes) <= limit:
         sys.stdout.write(raw + "\n")
         return 0 if ok else 1
 
-    # Spill full JSON to scratch file inside project or temp
+    # Spill full JSON to scratch file inside project or cwd
     spill_dir = os.path.join(os.path.abspath(project_dir), ".proj-cache", "spill") if project_dir else os.path.join(os.getcwd(), ".proj-cache", "spill")
     os.makedirs(long_path(spill_dir), exist_ok=True)
     spill_file = os.path.join(spill_dir, f"{verb.replace(' ', '_')}_{os.getpid()}.json")
     with open(long_path(spill_file), "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
-    preview_budget = max(1500, limit - 400)
-    preview = raw_bytes[:preview_budget].decode("utf-8", errors="ignore")
-    envelope = {
-        "ok": ok,
-        "verb": verb,
-        "truncated": True,
-        "totalBytes": len(raw_bytes),
-        "limitBytes": limit,
-        "spillPath": strip_long_path(spill_file),
-        "preview": preview + "...",
-    }
-    sys.stdout.write(json.dumps(envelope, ensure_ascii=False) + "\n")
+    spill_clean = strip_long_path(spill_file)
+
+    def _make_envelope(preview_text: str) -> str:
+        env: Dict[str, Any] = {
+            "ok": ok,
+            "verb": verb,
+            "truncated": True,
+            "totalBytes": len(raw_bytes),
+            "limitBytes": limit,
+            "spillPath": spill_clean,
+        }
+        if error:
+            env["error"] = error
+        if preview_text:
+            env["preview"] = preview_text
+        return json.dumps(env, ensure_ascii=False, separators=(",", ":"))
+
+    lo, hi = 0, min(len(raw), max(0, limit))
+    best = _make_envelope("")
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand_prev = raw[:mid] + ("..." if mid > 0 else "")
+        cand = _make_envelope(cand_prev)
+        if len(cand.encode("utf-8")) + 1 <= limit:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    sys.stdout.write(best + "\n")
     return 0 if ok else 1

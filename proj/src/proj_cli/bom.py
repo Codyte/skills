@@ -1,4 +1,4 @@
-"""BOM / Memorial de Materiais parser (&CR-E-LB 7002) and cross-project auditor."""
+"""BOM / Material Catalog parser and cross-project auditor."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ PDF_ITEM_RE = re.compile(
 
 
 def parse_memorial(path: str) -> Dict[str, Any]:
-    """Parse Memorial Descrição de Materiais (&CR-E-LB 7002) from .xlsm/.xlsx (preferred) or .pdf."""
+    """Parse material catalog / BOM from .xlsm/.xlsx (preferred) or .pdf."""
     ext = os.path.splitext(path)[1].lower()
     items: List[Dict[str, Any]] = []
     source_type = ext.lstrip(".")
@@ -83,7 +83,7 @@ def parse_memorial(path: str) -> Dict[str, Any]:
                 for m in PDF_ITEM_RE.finditer(txt):
                     desc = re.sub(r"\s+", " ", m.group(4)).strip()
                     # Trim footer boilerplate if present
-                    desc = re.split(r"\bLinde\s+Project\b|\bSub-Project\b|\bForm:\b", desc)[0].strip()
+                    desc = re.split(r"\b[A-Z][A-Za-z]+\s+Project\b|\bSub-Project\b|\bForm:\b", desc)[0].strip()
                     items.append(
                         {
                             "item": int(m.group(1)),
@@ -140,7 +140,7 @@ BOILERPLATE_TOKENS: Set[str] = {
 
 SCOPE_LABEL_RE = re.compile(
     r"\b(?:BY\s+SKID\s+SUPPLIER|SITE\s+CONSTRUCTOR|SITE\s+CONTRACTOR|BY\s+PANEL\s+SUPPLIER|"
-    r"INSTRUMENT\s+SUPPLIER|CLIENT|BY\s+VENDOR|LINDE|ARAUCO)\b",
+    r"INSTRUMENT\s+SUPPLIER|BY\s+CLIENT|BY\s+OWNER|CLIENT|OWNER|BY\s+VENDOR)\b",
     re.IGNORECASE,
 )
 
@@ -176,7 +176,7 @@ def classify_material_family(descricao: str) -> str:
 
 
 def _extract_lc_codes_from_xlsx(path: str) -> Tuple[Dict[str, int], Dict[str, List[str]], Dict[str, int]]:
-    """Extract engineering material/cable codes and scope labels from &CR-J-LC / &CR-E-LC spreadsheets."""
+    """Extract engineering material/cable codes and scope labels from cable/BOM spreadsheets."""
     code_counts: Dict[str, int] = {}
     code_samples: Dict[str, List[str]] = {}
     scope_labels: Dict[str, int] = {}
@@ -269,7 +269,7 @@ def audit_bom(
     scope: Optional[str] = None,
     latest_only: bool = True,
 ) -> Dict[str, Any]:
-    """Cross-audit Memorial (&CR-E-LB 7002) against indexed project files (especially instrumentation LCs & PDFs)."""
+    """Cross-audit material catalog / BOM against indexed project files (cable lists & drawings)."""
     parsed = parse_memorial(memorial_path)
     catalog: Dict[str, Dict[str, Any]] = {}
     for it in parsed["items"]:

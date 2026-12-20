@@ -1,4 +1,4 @@
-"""Project profile presets, auto-detection, and document role classification."""
+"""Declarative JSON project profiles, auto-detection, and document role classification."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import json
 import os
 import re
 import sqlite3
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .paths import long_path
+from ..paths import long_path
 
 # Priority order matters: e.g. "memorial descritivo" (spec) before generic "memorial" (catalog).
 ROLE_ORDER: List[str] = [
@@ -23,59 +24,30 @@ ROLE_ORDER: List[str] = [
     "quotation",
 ]
 
-GENERIC_PROFILE: Dict[str, Any] = {
-    "name": "generic",
-    "docCodePatterns": {},
-    "roleKeywords": {
-        "spec": ["memorial descritivo", "especific", "specification"],
-        "catalog": ["memorial", "catalogo", "catálogo", "lista de materiais", "bill of materials", "dgm"],
-        "cable_list": ["lista de cabos", "cable list", "cable schedule", "cabos", "cable"],
-        "layout": ["planta", "layout", "underground", "dist. circuitos", "distribui", "arranjo"],
-        "typical": ["tipico", "típico", "typical", "detalhe", "hook-up", "hookup", "interliga"],
-        "pid": ["p&id", "fluxograma"],
-        "datasheet": ["datasheet", "data sheet", "folha de dados", "manual"],
-        "quotation": ["cotac", "cotaç", "proposta", "orcamento", "orçamento", "lista base"],
-    },
-    "roleRegexes": {
-        "spec": [r"\bspec\b"],
-        "catalog": [r"\bbom\b", r"\bdgm\b"],
-        "pid": [r"\bpid\b", r"\bpfd\b"],
-        "quotation": [r"\bsov\b", r"\brfq\b"],
-    },
-}
+BUILTIN_PROFILE_NAMES: Tuple[str, ...] = ("generic", "isa-5.1", "iec-61355")
 
-LINDE_PROFILE: Dict[str, Any] = {
-    "name": "linde",
-    "docCodePatterns": {
-        "spec": [r"&CR-[A-Z]-SD\b", r"-SD(?:\s|\d|$)"],
-        "catalog": [r"&CR-[A-Z]-LB\s*7002\b", r"\bLB\s*7002\b"],
-        "cable_list": [r"&CR-[A-Z]-LC\b", r"-LC(?:\s|\d|$)"],
-        "layout": [r"&CR-[A-Z]-Z[AC]\b", r"-Z[AC](?:\s|\d|$)"],
-        "typical": [r"&CR-[A-Z]-ZH\b", r"-ZH(?:\s|\d|$)"],
-        "pid": [r"&CR-[A-Z]-FP\b", r"-FP(?:\s|\d|$)"],
-    },
-    "roleKeywords": copy.deepcopy(GENERIC_PROFILE["roleKeywords"]),
-    "roleRegexes": copy.deepcopy(GENERIC_PROFILE["roleRegexes"]),
-}
+_PROFILES_DIR = Path(__file__).resolve().parent
 
-BUILTIN_PROFILES: Dict[str, Dict[str, Any]] = {
-    "generic": GENERIC_PROFILE,
-    "linde": LINDE_PROFILE,
-}
+_IEC_61355_DETECT_RE = re.compile(
+    r"^(?:&[A-Z0-9]{2,4}-[A-Z]-[A-Z]{2}\s*\d|=[A-Z0-9]+\+[A-Z0-9]+&[A-Z]{2})",
+    re.IGNORECASE,
+)
 
-
-def detect_profile(conn: sqlite3.Connection) -> str:
-    """Return 'linde' if >= 3 files have doc_code LIKE '&CR-%', else 'generic'."""
-    cnt = conn.execute(
-        "SELECT COUNT(*) FROM files WHERE UPPER(COALESCE(doc_code, '')) LIKE '&CR-%'"
-    ).fetchone()[0]
-    return "linde" if cnt >= 3 else "generic"
+_ISA_51_TAG_DETECT_RE = re.compile(
+    r"^(?:PIT|PT|TIT|TT|FIT|FT|LIT|LT|AIT|AT|PDIT|PDT|PSV|PRV|SDV|BDV|XV|FV|PV|TV|LV|ZSC|ZSO|PSH|PSL|TSH|TSL)[-_]?\d{2,5}[A-Z]?$",
+    re.IGNORECASE,
+)
 
 
 def _merge_profile(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     merged = copy.deepcopy(base)
-    if override.get("name"):
-        merged["name"] = str(override["name"])
+    for scalar in ("name", "description", "docCodeRegex"):
+        if override.get(scalar):
+            merged[scalar] = str(override[scalar])
+    for list_key in ("obsoleteFolders", "clientSuppliedMarkers"):
+        if isinstance(override.get(list_key), list):
+            existing = list(merged.get(list_key) or [])
+            merged[list_key] = list(dict.fromkeys([str(x) for x in override[list_key]] + existing))
     for key in ("docCodePatterns", "roleKeywords", "roleRegexes"):
         if isinstance(override.get(key), dict):
             section = merged.setdefault(key, {})
@@ -86,8 +58,63 @@ def _merge_profile(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, 
     return merged
 
 
+def _load_builtin_profiles() -> Dict[str, Dict[str, Any]]:
+    loaded: Dict[str, Dict[str, Any]] = {}
+    generic_path = _PROFILES_DIR / "generic.json"
+    with open(generic_path, "r", encoding="utf-8") as fh:
+        generic_data = json.load(fh)
+    loaded["generic"] = generic_data
+
+    for name in BUILTIN_PROFILE_NAMES:
+        if name == "generic":
+            continue
+        p = _PROFILES_DIR / f"{name}.json"
+        with open(p, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        base_name = str(raw.get("extends", "generic")).lower()
+        base = loaded.get(base_name, generic_data)
+        loaded[name] = _merge_profile(base, raw)
+    return loaded
+
+
+BUILTIN_PROFILES: Dict[str, Dict[str, Any]] = _load_builtin_profiles()
+GENERIC_PROFILE: Dict[str, Any] = BUILTIN_PROFILES["generic"]
+ISA_51_PROFILE: Dict[str, Any] = BUILTIN_PROFILES["isa-5.1"]
+IEC_61355_PROFILE: Dict[str, Dict[str, Any]] = BUILTIN_PROFILES["iec-61355"]
+
+
+def list_profiles() -> List[Dict[str, str]]:
+    """Return compact metadata for built-in declarative profiles."""
+    return [
+        {
+            "name": name,
+            "description": str(BUILTIN_PROFILES[name].get("description", "")),
+        }
+        for name in BUILTIN_PROFILE_NAMES
+    ]
+
+
+def detect_profile(conn: sqlite3.Connection) -> str:
+    """Auto-detect 'iec-61355', 'isa-5.1', or 'generic' from indexed DB contents."""
+    rows = conn.execute(
+        "SELECT doc_code FROM files WHERE doc_code IS NOT NULL"
+    ).fetchall()
+    iec_hits = sum(1 for r in rows if _IEC_61355_DETECT_RE.match(str(r[0] or "").strip()))
+    if iec_hits >= 3:
+        return "iec-61355"
+
+    tag_rows = conn.execute(
+        "SELECT DISTINCT value FROM entities WHERE kind = 'inst_tag' LIMIT 200"
+    ).fetchall()
+    isa_hits = sum(1 for r in tag_rows if _ISA_51_TAG_DETECT_RE.match(str(r[0] or "").strip()))
+    if isa_hits >= 5:
+        return "isa-5.1"
+
+    return "generic"
+
+
 def load_profile(profile_name: str = "auto", conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
-    """Load 'auto', 'generic', 'linde', or a custom JSON profile file."""
+    """Load 'auto', 'generic', 'isa-5.1', 'iec-61355', or a custom JSON profile file."""
     name = (profile_name or "auto").strip()
     low = name.lower()
     if low == "auto":
@@ -108,7 +135,8 @@ def load_profile(profile_name: str = "auto", conn: Optional[sqlite3.Connection] 
             raw["name"] = os.path.splitext(os.path.basename(name))[0]
         return _merge_profile(base, raw)
 
-    raise ValueError(f"Unknown profile '{profile_name}' (expected auto, generic, linde, or JSON path).")
+    allowed = ", ".join(("auto",) + BUILTIN_PROFILE_NAMES)
+    raise ValueError(f"Unknown profile '{profile_name}' (expected {allowed}, or JSON path).")
 
 
 def classify_doc_role(
@@ -195,7 +223,6 @@ def extract_doc_title(rel_path: str, doc_code: Optional[str] = None) -> str:
 
     if " - " in stem:
         after = stem.split(" - ", 1)[1].strip()
-        # Strip trailing revision suffix if attached like "TITLE_Rev.0"
         cleaned = re.sub(r"[_\s]+(?:Rev\.?\s*\d+(?:\.\d+)?)$", "", after, flags=re.IGNORECASE).strip(" -_")
         if cleaned and not re.match(r"^(?:Rev\.?\s*\d+|EMISSAO-[A-Z])$", cleaned, re.IGNORECASE):
             return re.sub(r"\s+", " ", cleaned)
@@ -205,7 +232,7 @@ def extract_doc_title(rel_path: str, doc_code: Optional[str] = None) -> str:
         code_pat = re.escape(doc_code.strip()).replace(r"\ ", r"\s*")
         cleaned = re.sub(code_pat, "", cleaned, flags=re.IGNORECASE)
     else:
-        cleaned = re.sub(r"&CR-[A-Z]-[A-Z]{2}\s*\d+(?:\.\d+)?", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"&[A-Z0-9]{2,4}-[A-Z]-[A-Z]{2}\s*\d+(?:\.\d+)?", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\((?:PT|EN|ES)\)", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"[_\s-]*(?:Rev\.?\s*)?\d+(?:\.\d+)?$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"[_]+", " ", cleaned).strip(" -_")
