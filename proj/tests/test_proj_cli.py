@@ -2203,5 +2203,280 @@ class TestHookupAudit(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, msg=res.stderr)
 
 
+class TestDiffRev(unittest.TestCase):
+    def test_diff_rev_two_sqlite_dbs_standalone_and_determinism(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rev0 = root / "rev0"
+            rev1 = root / "rev1"
+
+            # --- Rev 0 ---
+            _make_pdf(rev0 / "&CR-J-ZC 8002_Rev.0.pdf", ["Area 8002 TT-202"])
+            _make_pdf(
+                rev0 / "&CR-J-ZC 8003_Rev.0.pdf",
+                ["Area 8003"],
+                annots_page1=["PIT-101", "JB-6550"],
+            )
+            _make_pdf(rev0 / "&CR-J-ZH 8001_Rev.0.pdf", ["Tipico fixo"])
+            _make_xlsx(
+                rev0 / "&CR-E-LB 7002_Rev.0.xlsx",
+                {
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Instrumentação", "CBL-001", "Cabo 1 par 1.5mm2"],
+                        ["2", "Instrumentação", "CBL-002", "Cabo 2 pares 1.5mm2"],
+                        ["3", "Instrumentação", "SUP-100", "Suporte padrao inox"],
+                    ]
+                },
+            )
+            _make_xlsx(
+                rev0 / "&CR-J-LC 8001_Rev.0.xlsx",
+                {
+                    "LC_Planilhada": [
+                        ["TAG", "TAG_CABO", "COD. ENG", "COMP", "BOBINA_CABO"],
+                        ["PIT-101", "CSUV101A", "CBL-001", "50", "SITE CONSTRUCTOR"],
+                    ]
+                },
+            )
+
+            # --- Rev 1 ---
+            # 8002 removed; 8003 changed (Rev.1, 2 pages, extra annot); 8004 added; ZH 8001 unchanged (exact copy)
+            _make_pdf(
+                rev1 / "&CR-J-ZC 8003_Rev.1.pdf",
+                ["Area 8003 Rev 1", "Sheet 2"],
+                annots_page1=["PIT-101", "JB-6550", "FIT-301"],
+            )
+            _make_pdf(
+                rev1 / "&CR-J-ZC 8004_Rev.0.pdf",
+                ["Area 8004 PIT-101"],
+                annots_page1=["CSUV301A"],
+            )
+            shutil.copy2(rev0 / "&CR-J-ZH 8001_Rev.0.pdf", rev1 / "&CR-J-ZH 8001_Rev.0.pdf")
+            _make_xlsx(
+                rev1 / "&CR-E-LB 7002_Rev.1.xlsx",
+                {
+                    "Lista": [
+                        ["ITEM", "AGRUPAMENTO", "CÓD. ENG.", "DESCRIÇÃO"],
+                        ["1", "Instrumentação", "CBL-001", "Cabo 1 par 1.5mm2 blindado"],
+                        ["2", "Instrumentação", "CBL-003", "Cabo 4 pares 1.5mm2"],
+                        ["3", "Instrumentação", "SUP-100", "Suporte padrao inox"],
+                    ]
+                },
+            )
+            _make_xlsx(
+                rev1 / "&CR-J-LC 8001_Rev.1.xlsx",
+                {
+                    "LC_Planilhada": [
+                        ["TAG", "TAG_CABO", "COD. ENG", "COMP", "BOBINA_CABO"],
+                        ["PIT-101", "CSUV101A", "CBL-001", "75", "SITE CONSTRUCTOR"],
+                        ["FIT-301", "CSUV301A", "CBL-001", "25", "SITE CONSTRUCTOR"],
+                    ]
+                },
+            )
+
+            db0 = rev0 / ".proj-index.sqlite"
+            db1 = rev1 / ".proj-index.sqlite"
+            index_project(str(rev0), str(db0), workers=1)
+            index_project(str(rev1), str(db1), workers=1)
+
+            # Run CLI twice and verify byte-for-byte deterministic output
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = cli_main(["diff-rev", str(db0), str(db1)])
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main(["diff-rev", str(db0), str(db1)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(buf1.getvalue(), buf2.getvalue())
+
+            payload = json.loads(buf1.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["verb"], "diff-rev")
+            data = payload["data"]
+            self.assertTrue(data["hasChanges"])
+
+            # Drawings diff
+            d_added = {d["key"] for d in data["drawings"]["added"]}
+            d_removed = {d["key"] for d in data["drawings"]["removed"]}
+            d_changed = {d["key"]: d["changes"] for d in data["drawings"]["changed"]}
+            self.assertEqual(d_added, {"&CR-J-ZC 8004"})
+            self.assertEqual(d_removed, {"&CR-J-ZC 8002"})
+            self.assertIn("&CR-J-ZC 8003", d_changed)
+            self.assertEqual(d_changed["&CR-J-ZC 8003"]["rev"], {"from": "0", "to": "1"})
+            self.assertEqual(d_changed["&CR-J-ZC 8003"]["pages"], {"from": 1, "to": 2})
+            self.assertEqual(data["summary"]["drawings"]["unchanged"], 1)
+
+            # Tags diff
+            t_added = {t["tag"] for t in data["tags"]["added"]}
+            t_removed = {t["tag"] for t in data["tags"]["removed"]}
+            t_changed = {t["tag"]: t for t in data["tags"]["changed"]}
+            self.assertIn("FIT-301", t_added)
+            self.assertIn("CSUV301A", t_added)
+            self.assertIn("TT-202", t_removed)
+            self.assertIn("PIT-101", t_changed)
+            self.assertEqual(t_changed["PIT-101"]["addedDocs"], ["&CR-J-ZC 8004"])
+
+            # BOM diff
+            b_added = {b["codigo"] for b in data["bom"]["added"]}
+            b_removed = {b["codigo"] for b in data["bom"]["removed"]}
+            b_changed = {b["codigo"]: b["changes"] for b in data["bom"]["changed"]}
+            self.assertEqual(b_added, {"CBL-003"})
+            self.assertEqual(b_removed, {"CBL-002"})
+            self.assertIn("CBL-001", b_changed)
+            self.assertIn("descricao", b_changed["CBL-001"])
+            self.assertEqual(b_changed["CBL-001"]["qty"], {"from": 50.0, "to": 100.0, "delta": 50.0})
+            self.assertEqual(b_changed["CBL-001"]["occurrences"], {"from": 1, "to": 2, "delta": 1})
+            self.assertEqual(data["summary"]["bom"]["unchanged"], 1)
+
+            # Standalone SQLite DBs (original project dirs deleted) still diff drawings, tags, AND BOM chunks!
+            copy0 = root / "standalone_0.sqlite"
+            copy1 = root / "standalone_1.sqlite"
+            shutil.copy2(db0, copy0)
+            shutil.copy2(db1, copy1)
+            shutil.rmtree(rev0)
+            shutil.rmtree(rev1)
+
+            rc_st, out_st = _run_cli(["diff-rev", str(copy0), str(copy1)])
+            self.assertEqual(rc_st, 0)
+            st_bom_added = {b["codigo"] for b in out_st["data"]["bom"]["added"]}
+            st_bom_removed = {b["codigo"] for b in out_st["data"]["bom"]["removed"]}
+            self.assertEqual(st_bom_added, {"CBL-003"})
+            self.assertEqual(st_bom_removed, {"CBL-002"})
+            self.assertTrue(any(b["codigo"] == "CBL-001" for b in out_st["data"]["bom"]["changed"]))
+
+    def test_diff_rev_json_snapshots_report_model_and_in_db_emissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Native JSON snapshots
+            snap_a = root / "snap_a.json"
+            snap_b = root / "snap_b.json"
+            snap_a.write_text(
+                json.dumps(
+                    {
+                        "drawings": [{"key": "DWG-01", "rev": "0", "pages": 1, "sha256": "aaa111"}],
+                        "tags": [{"tag": "PT-100", "kind": "inst_tag", "docs": ["DWG-01"]}],
+                        "bom": [{"codigo": "MAT-1", "descricao": "Valvula 1/2", "qty": 4, "unit": "Un"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            snap_b.write_text(
+                json.dumps(
+                    {
+                        "drawings": [
+                            {"key": "DWG-01", "rev": "1", "pages": 2, "sha256": "bbb222"},
+                            {"key": "DWG-02", "rev": "0", "pages": 1, "sha256": "ccc333"},
+                        ],
+                        "tags": [
+                            {"tag": "PT-100", "kind": "inst_tag", "docs": ["DWG-01", "DWG-02"]},
+                            {"tag": "FT-200", "kind": "inst_tag", "docs": ["DWG-02"]},
+                        ],
+                        "bom": [{"codigo": "MAT-1", "descricao": "Valvula 1/2", "qty": 6, "unit": "Un"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rc_sn, out_sn = _run_cli(["diff-rev", str(snap_a), str(snap_b), "--only", "tags,bom"])
+            self.assertEqual(rc_sn, 0)
+            self.assertNotIn("drawings", out_sn["data"])
+            self.assertEqual(out_sn["data"]["summary"]["tags"]["added"], 1)
+            self.assertEqual(out_sn["data"]["summary"]["tags"]["changed"], 1)
+            self.assertEqual(out_sn["data"]["bom"]["changed"][0]["changes"]["qty"]["delta"], 2.0)
+
+            # Invalid --only section returns ok=False cleanly
+            rc_bad, out_bad = _run_cli(["diff-rev", str(snap_a), str(snap_b), "--only", "bogus"])
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(out_bad["ok"])
+
+            # 2. In-DB emission diff (EMISSAO-A vs EMISSAO-B inside a single SQLite DB)
+            proj_dir = root / "single_proj"
+            _make_pdf(proj_dir / "EMISSAO-A" / "&CR-J-ZC 8003_Rev.0.pdf", ["Layout Rev 0 PIT-101"])
+            _make_pdf(proj_dir / "EMISSAO-B" / "&CR-J-ZC 8003_Rev.1.pdf", ["Layout Rev 1 PIT-101 FIT-202"])
+            db_path = proj_dir / ".proj-index.sqlite"
+            index_project(str(proj_dir), str(db_path), workers=1)
+
+            rc_em, out_em = _run_cli(["diff-rev", "EMISSAO-A", "EMISSAO-B", "--db", str(db_path)])
+            self.assertEqual(rc_em, 0)
+            self.assertEqual(out_em["data"]["base"]["kind"], "db_scope")
+            self.assertEqual(out_em["data"]["summary"]["drawings"]["changed"], 1)
+            self.assertEqual([t["tag"] for t in out_em["data"]["tags"]["added"]], ["FIT-202"])
+
+    def test_diff_rev_inline_cap_9500_bytes_and_out_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap_a = root / "large_a.json"
+            snap_b = root / "large_b.json"
+
+            snap_a.write_text(
+                json.dumps({"drawings": [], "tags": [], "bom": []}),
+                encoding="utf-8",
+            )
+            snap_b.write_text(
+                json.dumps(
+                    {
+                        "drawings": [
+                            {
+                                "key": f"&CR-J-ZC {8000 + i}",
+                                "doc_code": f"&CR-J-ZC {8000 + i}",
+                                "rel_path": f"EMISSAO-B/&CR-J-ZC {8000 + i}_Rev.0.pdf",
+                                "rev": "0",
+                                "pages": 1,
+                                "sha256": f"{i:016x}",
+                            }
+                            for i in range(60)
+                        ],
+                        "tags": [
+                            {"tag": f"PIT-{1000 + i}", "kind": "inst_tag", "docs": [f"&CR-J-ZC {8000 + (i % 60)}"]}
+                            for i in range(180)
+                        ],
+                        "bom": [
+                            {
+                                "codigo": f"MAT-{1000 + i}",
+                                "descricao": f"Material sintetico para teste de cap inline numero {i}",
+                                "qty": float(i + 1),
+                                "unit": "Un",
+                            }
+                            for i in range(120)
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Inline call must stay strictly <= 9500 UTF-8 bytes and remain valid structured JSON
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["diff-rev", str(snap_a), str(snap_b)])
+            self.assertEqual(rc, 0)
+            raw_stdout = buf.getvalue()
+            self.assertLessEqual(len(raw_stdout.encode("utf-8")), 9500)
+
+            parsed = json.loads(raw_stdout)
+            self.assertTrue(parsed["ok"])
+            self.assertTrue(parsed["data"]["truncated"])
+            self.assertEqual(parsed["data"]["summary"]["drawings"]["added"], 60)
+            self.assertEqual(parsed["data"]["summary"]["tags"]["added"], 180)
+            self.assertEqual(parsed["data"]["summary"]["bom"]["added"], 120)
+            spill_path = Path(parsed["data"]["spillPath"])
+            self.assertTrue(spill_path.is_file())
+            full_spilled = json.loads(spill_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(full_spilled["data"]["tags"]["added"]), 180)
+            self.assertEqual(len(full_spilled["data"]["bom"]["added"]), 120)
+
+            # --out writes full untruncated JSON and emits compact summary
+            out_file = root / "full_diff.json"
+            rc_out, out_summary = _run_cli(["diff-rev", str(snap_a), str(snap_b), "--out", str(out_file)])
+            self.assertEqual(rc_out, 0)
+            self.assertTrue(out_summary["ok"])
+            self.assertEqual(Path(out_summary["writtenTo"]).resolve(), out_file.resolve())
+            full_written = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(full_written["data"]["drawings"]["added"]), 60)
+            self.assertEqual(len(full_written["data"]["tags"]["added"]), 180)
+            self.assertEqual(len(full_written["data"]["bom"]["added"]), 120)
+
+
 if __name__ == "__main__":
     unittest.main()

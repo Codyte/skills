@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -14,7 +15,8 @@ from . import __version__
 from .area import trace_area
 from .bom import audit_bom, parse_memorial
 from .db import connect_db, index_project
-from .paths import default_db_path, emit_json, long_path, strip_long_path
+from .diff_rev import DEFAULT_INLINE_CAP_BYTES, cap_diff_payload_for_inline, diff_revisions
+from .paths import default_db_path, emit_json, long_path, output_limit_bytes, strip_long_path
 from .report import generate_report
 from .server import serve_report
 
@@ -260,6 +262,35 @@ def cmd_open(args: argparse.Namespace) -> int:
     return serve_report(args.path, port=args.port, open_browser=not args.no_browser)
 
 
+def cmd_diff_rev(args: argparse.Namespace) -> int:
+    sections = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else None
+    spill_root: Optional[str] = None
+    if args.dir:
+        spill_root = os.path.abspath(args.dir)
+    elif os.path.isdir(long_path(args.target)):
+        spill_root = os.path.abspath(args.target)
+    elif os.path.isfile(long_path(args.target)):
+        spill_root = os.path.dirname(os.path.abspath(args.target))
+
+    res = diff_revisions(
+        args.base,
+        args.target,
+        db_path=args.db,
+        project_dir=args.dir,
+        scope=args.scope,
+        latest_only=not args.all_revs,
+        sections=sections,
+        limit=args.limit,
+    )
+    if args.out:
+        return emit_json("diff-rev", res, out_path=args.out, project_dir=spill_root)
+
+    cap = min(output_limit_bytes(), DEFAULT_INLINE_CAP_BYTES)
+    payload = cap_diff_payload_for_inline("diff-rev", res, max_bytes=cap, project_dir=spill_root)
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return 0
+
+
 def cmd_crop(args: argparse.Namespace) -> int:
     pdf_path = os.path.abspath(args.pdf)
     doc = pymupdf.open(long_path(pdf_path))
@@ -428,6 +459,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--port", type=int, default=0, help="Local HTTP port (default: ephemeral).")
     p_open.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser.")
     p_open.set_defaults(func=cmd_open)
+
+    p_diff = sub.add_parser(
+        "diff-rev",
+        help="Compare two indexed revisions (SQLite DBs, project dirs, JSON snapshots, or in-DB emissions).",
+    )
+    p_diff.add_argument("base", help="Base revision (.sqlite DB, indexed dir, .json snapshot, or emission/path filter).")
+    p_diff.add_argument("target", help="Target revision (.sqlite DB, indexed dir, .json snapshot, or emission/path filter).")
+    p_diff.add_argument("--dir", help="Project root directory (for in-DB emission/scope comparison).")
+    p_diff.add_argument("--db", help="Custom SQLite DB path (for in-DB emission/scope comparison).")
+    p_diff.add_argument("--scope", help="Filter SQLite sources by relative path substring.")
+    p_diff.add_argument("--all-revs", action="store_true", help="Include non-latest/obsolete files in SQLite sources.")
+    p_diff.add_argument("--only", help="Comma-separated sections to include: drawings,tags,bom.")
+    p_diff.add_argument("--limit", type=int, default=0, help="Max items per added/removed/changed list (0 = auto-cap).")
+    p_diff.add_argument("--out", help="Write full untruncated JSON diff to file.")
+    p_diff.set_defaults(func=cmd_diff_rev)
 
     return p
 
