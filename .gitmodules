@@ -19,3 +19,6 @@
 [submodule "KicadCLI"]
 	path = kicad
 	url = https://github.com/Codyte/kicad-cli.git
+[submodule "proj"]
+	path = proj
+	url = https://github.com/Codyte/proj-cli.git
